@@ -5,9 +5,12 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { LuaFactory } = require('./.local-tools/display-validation/node_modules/wasmoon');
 const { openCharx } = require('./.local-tools/risuai-charx-toolkit/scripts/charx-io');
-const { extractCharx } = require('./.local-tools/risuai-charx-toolkit/scripts/folder-io');
+const { extractCharx, reassembleCharx } = require('./.local-tools/risuai-charx-toolkit/scripts/folder-io');
 const { Browser, render, makeStored, prepareMarkup, resolveCss, displayProbe } = require('./.work/display_validation_helpers.cjs');
-const { patchLua, source, artifact } = require('./build_v69_image_recovery.cjs');
+const { patchLua, source: v69Source, artifact: v69Artifact } = require('./build_v69_image_recovery.cjs');
+const version = process.argv.includes('--v70') ? 70 : 69;
+const source = version === 70 ? path.resolve(__dirname, '../.work/connection-errors/source') : v69Source;
+const artifact = v69Artifact.replace('soya-v69', 'soya-v' + version);
 
 const oldPath = path.join(__dirname, '라이트보드  삽화 4.1.0-soya-v67.module.charx');
 const previous = openCharx(oldPath);
@@ -18,40 +21,55 @@ const values = {
   'toggle_lb-xnai.kv.position': '0', 'toggle_lb-xnai.kv.ar': '5',
 };
 const restore = text => text.replaceAll('\uE700', '<').replaceAll('\uE701', '>');
-const bump = value => JSON.parse(JSON.stringify(value).replaceAll('soya-v67', 'soya-v69'));
+const bump = value => JSON.parse(JSON.stringify(value).replaceAll('soya-v67', 'soya-v' + version));
 
 function auditArtifact() {
   assert.equal(crypto.createHash('sha256').update(fs.readFileSync(oldPath)).digest('hex'),
     'f8f37d7acc14aac3be4eac1916ed242cb7623e29ab289b7c4a0b98cfb9f94385');
-  assert.equal(release.lua, patchLua(previous.lua));
+  assert.equal(release.lua, patchLua(previous.lua, version));
   assert.deepEqual(release._card, bump(previous._card));
   const expected = bump(previous._moduleData);
   expected.module.trigger[0].effect[0].code = release.lua;
   assert.deepEqual(release._moduleData, expected);
   for (const key of ['assets', 'risumAssets', 'xMeta', 'css', 'defaultVariables'])
     assert.deepEqual(release[key], previous[key], `preserved ${key}`);
-  const extracted = fs.mkdtempSync(path.join(__dirname, '.work/v69-roundtrip-'));
-  extractCharx(artifact, extracted);
-  for (const name of ['card.json', 'module.json', 'manifest.json'])
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(extracted, name), 'utf8')),
-      JSON.parse(fs.readFileSync(path.join(source, name), 'utf8')), `toolkit roundtrip ${name}`);
-  assert.equal(fs.readFileSync(path.join(extracted, 'backgroundHTML.md'), 'utf8'),
-    fs.readFileSync(path.join(source, 'backgroundHTML.md'), 'utf8'));
+  fs.mkdirSync(path.dirname(source), { recursive: true });
+  const extracted = fs.mkdtempSync(path.join(source, '../roundtrip-'));
+  try {
+    extractCharx(artifact, extracted);
+    if (version === 70) {
+      const roundtrip = path.join(extracted, 'roundtrip.charx');
+      reassembleCharx(extracted, roundtrip);
+      const reopened = openCharx(roundtrip);
+      assert.deepEqual(reopened._card, release._card);
+      assert.deepEqual(reopened._moduleData, release._moduleData);
+      for (const key of ['assets', 'risumAssets', 'xMeta', 'css', 'defaultVariables'])
+        assert.deepEqual(reopened[key], release[key], `toolkit roundtrip ${key}`);
+    } else {
+      for (const name of ['card.json', 'module.json', 'manifest.json'])
+        assert.deepEqual(JSON.parse(fs.readFileSync(path.join(extracted, name), 'utf8')),
+          JSON.parse(fs.readFileSync(path.join(source, name), 'utf8')), `toolkit roundtrip ${name}`);
+      assert.equal(fs.readFileSync(path.join(extracted, 'backgroundHTML.md'), 'utf8'),
+        fs.readFileSync(path.join(source, 'backgroundHTML.md'), 'utf8'));
+    }
+  } finally { fs.rmSync(extracted, { recursive: true, force: true }); }
   console.log('PASS artifact roundtrip, previous artifact hash, assets, settings and unrelated Lua');
 }
 
-async function rawCase({ narrative, nodes, manifest, expected, failSlot, manifestStatus = 200 }) {
-  const engine = await new LuaFactory().createEngine({ enableProxy: false });
+async function rawCase({ narrative, nodes, manifest, expected, failSlot, manifestStatus = 200, connection }) {
+  const engine = await new LuaFactory().createEngine(connection ? { injectObjects: true } : { enableProxy: false });
   const session = 'risu_' + 'a'.repeat(64);
   const stored = narrative + '\n\n' + nodes.map(({ slot, content = '{{inlay::saved-' + slot + '}}', asset = false }) =>
     `<lb-xnai ${slot === -1 ? 'kv' : 'scene="' + slot + '"'} session="${session}"${asset ? ' asset="1"' : ''}>${content}</lb-xnai>`).join('\n');
   const target = { role: 'char', data: stored };
   const requests = [], applied = [], alerts = [], events = [];
+  const timers = [];
+  let healthReads = 0;
   let manifests = 0;
   try {
     engine.global.set('test_target', target);
     engine.global.set('test_manifest', manifest);
-    engine.global.set('json', { decode: JSON.parse });
+    engine.global.set('json', { decode: JSON.parse, encode: JSON.stringify });
     engine.global.set('getFullChat', () => [target]);
     engine.global.set('getChat', () => target);
     engine.global.set('getGlobalVar', (_tid, key) => key === 'toggle_lb-xnai.enabled' ? '1' : '0');
@@ -68,10 +86,28 @@ async function rawCase({ narrative, nodes, manifest, expected, failSlot, manifes
     engine.global.set('testManifestBody', JSON.stringify(manifest));
     engine.global.set('testManifestStatus', manifestStatus);
     engine.global.set('testFailSlot', failSlot ?? -999);
+    engine.global.set('getChatVar', () => connection?.endpoint ?? 'https://test.invalid');
+    engine.global.set('request', async (_tid, url) => {
+      healthReads++;
+      assert.equal(url, (connection?.endpoint ?? 'https://test.invalid') + '/api/illustration_context/bridge/health');
+      if (connection?.requestError) throw new Error(connection.requestError);
+      if (connection?.timeout) return new Promise(() => {});
+      return JSON.stringify({ status: connection?.healthStatus ?? 200,
+        data: connection?.healthBody ?? JSON.stringify({ ok: true, version: 10,
+          easy_edit: true, slot_animation_metadata: true, asset_display_metadata: true, asset_reroll: true }) });
+    });
+    engine.global.set('sleep', (_tid, ms) => {
+      assert.equal(ms, 5000, 'existing connection timeout preserved');
+      return new Promise(resolve => timers.push(setTimeout(resolve, 5)));
+    });
     // Keep the real target-selection, manifest parser, generation loop and
     // atomic application. Stub only transport/provider behavior.
-    await engine.doString('async=function(f) return f end\nlistenEdit=function() end\n' + release.lua + `
-ensureServerConnection=function() return 'https://test.invalid' end
+    const runtime = connection ? fs.readFileSync(path.join(__dirname, '../reference/RisuAI/src/ts/process/scriptings.ts'), 'utf8')
+      .split('function async(callback)')[1].split('callListenMain = async')[0] : '';
+    if (connection) await engine.doString('json=(function()\n' + fs.readFileSync(
+      path.join(__dirname, '../reference/RisuAI/public/lua/json.lua'), 'utf8') + '\nend)()');
+    await engine.doString((connection ? 'function async(callback)' + runtime : 'async=function(f) return f end\n')
+      + 'listenEdit=function() end\n' + release.lua + (connection ? '' : "\nensureServerConnection=function() return 'https://test.invalid' end\n") + `
 buildPayload=function(tid,chats,sid,index,limit,text,action,slot)
   if action~='generate' then error('unexpected semantic rebuild') end
   return tostring(slot),1
@@ -85,13 +121,32 @@ generateImage=function(tid,payload)
   testRecordGeneration(slot)
   return {await=function()
     if slot==testFailSlot then error('synthetic generation failure') end
+    ${connection?.invalidImage ? "if true then return 'Error: Image generation failed' end" : ''}
     return '{{inlay::new-'..tostring(slot)..'}}'
   end}
 end
 testRun=function() return generateBatch('fixture',0) end
 `);
-    engine.global.get('testRun')();
+    if (connection) await engine.doString("onButtonClick('fixture','lb-xnai-generate-all/0'):await()");
+    else engine.global.get('testRun')();
     assert.deepEqual(requests, expected, narrative);
+    if (connection) {
+      assert.equal(healthReads, connection.healthReads ?? 1);
+      if (connection.message) {
+        assert.ok(alerts.some(text => text.includes(connection.message)), JSON.stringify(alerts));
+        assert.equal(applied.length, 0, 'failed connection/generation preserves saved images');
+        assert.ok(events.some(text => text.includes('ERROR')), 'failure is logged');
+        if (connection.message.includes('모듈 서버 주소')) {
+          assert.equal(manifests, 0, 'module connection failure stops before manifest and image requests');
+          assert.ok(alerts[0].includes('Risu WebUI URL: 미확인'));
+          assert.ok(!alerts[0].includes('[Risu 이미지 생성 경로 실패]'));
+        } else if (connection.message.includes('Risu 이미지 생성')) {
+          assert.ok(alerts[0].includes('모듈 서버 연결 확인: 통과'));
+          assert.ok(alerts[0].includes('WebUI URL'));
+        } else assert.ok(!alerts[0].includes('[Risu 이미지 생성 경로 실패]'), 'other stages must not blame WebUI');
+        return;
+      }
+    }
     assert.equal(manifests, 1, 'one authoritative manifest before all generation');
     if (manifestStatus !== 200 || failSlot !== undefined) {
       assert.equal(applied.length, 0, 'failed batch leaves chat untouched');
@@ -113,10 +168,34 @@ testRun=function() return generateBatch('fixture',0) end
   } catch (error) {
     console.error('RAW fixture failed:', { narrative, requests, applied: applied.length, alerts, events: events.slice(-10) });
     throw error;
-  } finally { engine.global.close(); }
+  } finally { for (const timer of timers) clearTimeout(timer); engine.global.close(); }
 }
 
 async function testRaw() {
+  if (version === 70) {
+    for (const connection of [
+      { endpoint: '', healthReads: 0, message: '[모듈 서버 주소 연결 실패]' },
+      { endpoint: 'http://test.invalid', healthReads: 0, message: '[모듈 서버 주소 연결 실패]' },
+      { healthStatus: 404, message: '[모듈 서버 주소 연결 실패]' },
+      { healthStatus: 502, message: '[모듈 서버 주소 연결 실패]' },
+      { requestError: 'connection refused', message: '[모듈 서버 주소 연결 실패]' },
+      { timeout: true, message: '[모듈 서버 주소 연결 실패]' },
+      { healthBody: '<html>expired tunnel</html>', message: '[모듈 서버 주소 연결 실패]' },
+      { healthBody: '{"ok":true,"version":9}', message: '[모듈 서버 주소 연결 실패]' },
+      { healthStatus: 404, invalidImage: true, message: '[모듈 서버 주소 연결 실패]' },
+      { invalidImage: true, message: '[Risu 이미지 생성 경로 실패]' },
+      { throwImage: true, message: '[Risu 이미지 생성 경로 실패]' },
+      { manifestFailure: true, message: '현재 응답 전체 생성 중 오류' },
+      { endpoint: 'https://alternate.invalid', invalidImage: true, message: '[Risu 이미지 생성 경로 실패]' },
+      { endpoint: 'https://another.invalid' },
+      {},
+    ]) await rawCase({ narrative: 'connection regression', nodes: [{ slot: 2 }],
+      manifest: { slots: [2], animated: [], assets: [] }, connection,
+      manifestStatus: connection.manifestFailure ? 404 : 200,
+      failSlot: connection.throwImage ? 2 : undefined,
+      expected: connection.message?.includes('모듈 서버 주소') || connection.manifestFailure ? [] : [2] });
+    console.log('PASS: 15 actual button-entry connection, unknown WebUI, image failure, manifest failure and success cases');
+  }
   await rawCase({ narrative: 'Hana returns to the observatory.',
     nodes: [{ slot: -1 }, { slot: 2 }, { slot: 3, content: '' }, { slot: 4, content: '  ' }, { slot: 9 }],
     manifest: { slots: [-1, 2, 4, 7], animated: [], assets: [] }, expected: [-1, 2] });
@@ -320,6 +399,7 @@ async function testPocketRisuParser() {
 (async () => {
   auditArtifact();
   await testRaw();
+  if (process.argv.includes('--raw-only')) return;
   await testDisplay();
   if (process.argv.includes('--pocketrisu')) await testPocketRisuParser();
   else console.log('PocketRisu parser check skipped: pass --pocketrisu to use the deployed local server');
