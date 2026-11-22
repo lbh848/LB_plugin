@@ -4,6 +4,8 @@
 
 ## 파일과 버전
 
+- Current user override: keep the module and plugin at v74 until the user requests a new version. Rebuild the v74 artifact after preserving its prior local copy under the active task's scratch directory. This overrides the version-increment rules below for the current correction cycle.
+
 - 배포 파일은 루트의 `lightboard_illust_status.js` 하나다. 버전별 새 파일을 만들지 않는다.
 - 온라인 업데이트 호환성을 위해 `//@name lightboard-illust-status-v42`를 변경하지 않는다.
 - 새 배포마다 `//@version`을 증가시키되 선언을 첫 512바이트 안에 유지한다.

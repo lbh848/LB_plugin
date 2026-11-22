@@ -14,3 +14,5 @@ config.json
 notification_cache.json
 reference/
 요구사항/
+.work/
+module/backend/

@@ -1,5 +1,45 @@
 # 개발 규칙과 주의점
 
+### v74 plugin dashboard, image endpoint comparison & module hint
+
+The user has frozen the current release at v74 until they request another version. Keep the module filename, module metadata, and plugin version at v74 during subsequent corrections; retain the previous local v74 artifact as a backup under the active task's scratch directory before rebuilding.
+
+Plugin v74 adds a post-send `RISU 이미지 생성 주소 비교` section plus a reorganized 3-tab responsive dashboard (`메인`: `서버 연결` and `RISU 이미지 생성 주소 비교`, `히스토리`: `삽화 세션`, `설정`: `플로팅 진행창 및 감시`) with a sticky header, ARIA tab keyboard navigation, and accessible slide switches.
+
+Module `soya-v74` is built from `soya-v73` via `node module/build_v74_plugin_check_hint.cjs <fresh-source-folder>` and updates `IMAGE_REQUEST_ERROR` so users who pass the module health gate but fail on Risu's image request are directed to `soya comfy 플러그인 → RISU 이미지 생성 주소 비교 → 최근 전송 주소 확인` alongside the exact Risu settings path (`설정 → 기타 봇 → 이미지 생성 → ComfyUI → ComfyUI 요청 URL`). All v73 assets, CSS, regexes, lorebook, and Lua generation/editor paths are preserved.
+
+Because RisuAI's `allowedDbKeys` does not expose `sdProvider` or `comfyUiUrl`, the plugin inspects `Risuai.getFetchLogs()` only when explicitly requested by the user (and on subsequent refreshes within the same session once permission is granted). On the first check per session, the plugin temporarily calls `hideContainer()` around `getFetchLogs()` and restores `showContainer('fullscreen')` in `finally` so Risu's `AlertComp` (`z-index: 50`) permission prompt is never hidden behind the fullscreen iframe (`z-index: 1000`). Status polls pass `logFetch: false` to `nativeFetch` so polling does not crowd out recent image-generation failures from Risu's 20-entry `fetchLog` buffer. Request bodies are matched only against fixed illustration protocol tokens inside image-prompt fields; chat message contents are never read, stored, or displayed.
+
+### v73 versioning and DRAW POINT
+
+The user has frozen the current release at v73 until they request another version. Keep the module filename, module metadata and plugin version at v73 during these corrections; retain the previous local v73 artifact as a backup under the active task's scratch directory before rebuilding.
+
+Use one release number for the current artifacts: `v73` in display names and `73` in the plugin update header. The existing Risu updater compares dot-separated numeric components and accepts integer versions. Keep the plugin's update identity and persistent storage keys unchanged. Do not require a particular companion version or compare module and plugin release numbers at runtime. The verifier discovers the current module file independently and reads the plugin version from its header.
+
+The module owns the DRAW POINT editor, its draft, filtered text, position mapping, and chat writes. The plugin only recognizes the submit action as a status signal. Closing the editor discards the draft; submission checks that the original response is unchanged before saving markers and entering the existing regeneration path. Keep filtered text and displayed-text positions linked with the existing mapping and restore functions, including hidden XML, LBDATA and existing images. Multiple explicit points join automatic candidates, with explicit points retained first within the existing 64-candidate transport limit. The server identifies marked C anchors separately from prose and supplies them to CHARACTER-RESOLVE as optional candidates.
+
+When checking a new action signal in the running app, inspect the installed companion as well as the local file. The user's installed v1.0.39 companion did not include draw-generate even though the local v73 source did. Update the existing plugin entry under its stable identity; do not introduce a runtime version requirement. The floating window also requires a working configured HTTPS endpoint. Verify connection state separately from image generation, since generation and status requests can use different configured routes. A floating preview verifies its display only, not active-generation discovery.
+
+The editor displays plain text and insertion buttons only at sentence/paragraph boundaries. Reuse the existing boundary scanner on marker-free text and map offsets back to the draft. Validate placement with that same function; do not accept arbitrary word offsets. Manual sentence scanning recognizes closing Markdown emphasis, while automatic candidate selection keeps its existing behavior.
+
+Editor actions rely on Risu's existing message refresh after onButtonClick returns. Do not call reloadChat or reloadDisplay for opening, marker changes or closing: explicit refreshes duplicate display passes, and reloadDisplay additionally invalidates every visible message. Submission is different: after saving the draft and clearing editor state, call reloadChat once before regenerateBatch. Generation awaits network work, so waiting for onButtonClick to return leaves the old modal visible until generation finishes. Read the small active-editor index before decoding its full draft in the display hook. In deployed PocketRisu v1.15.2, removing these redundant refreshes reduced a measured open from about 3.8 seconds to 2.7 seconds. Profiling then identified the dominant remaining cost in LightBoard Backend 5.0.1's editDisplay hook, before the SOYA display hook. With the focused backend lookup correction below, the same response opened in 620 ms; adding and removing a marker took 535 ms and 560 ms. These are individual interactive measurements in the user's long chat, not general performance guarantees. Existing saved markers remained intact; verification drafts were discarded without image generation.
+
+Lua editDisplay hooks run before character display regex and CBS processing. Encode every editor prose code point as an HTML numeric entity, including newlines, so response headers and UI tokens cannot be interpreted again. Hiding only HTML brackets is insufficient. Keep OUTPUT wrappers in stored text but omit them from the editor through the same source-position map. Apply the user's existing context filters before this display encoding.
+
+Manually verified the corrected v73 editor in deployed PocketRisu v1.15.2 through interactive Playwright CLI, with OUTPUT-only mode and the user's existing comment/image/Consol removal patterns. The original LINE UI replacement was reproduced before updating. After updating, the narrative and insertion controls remained intact; two markers could be added, individually removed and cleared, and closing discarded the draft. At 390×844 the dialog had no horizontal overflow and its action footer stayed in view. This check did not submit image generation.
+
+Build with `node module/build_v73_sentence_points.cjs <fresh-source-folder>` using a source folder under the active application's `src/.work/`. The builder extracts v72 through the existing Toolkit and refuses to overwrite artifacts. Existing v69/v70/v71 regression fixtures are historical fixtures, not runtime version dependencies. Do not claim those fixtures validate the new editor's full Risu interaction.
+
+The upstream LightBoard Backend 5.0.1 menu display reads all chat messages through getFullChat, then uses only meta.index + 1. In the user's long chat this dominates every marker click. `node module/backend/build_v73_display.cjs <fresh-source-folder>` builds the focused v73 compatibility artifact with that lookup replaced by getChat(triggerId, meta.index). Preserve the upstream reference, backend identity, generation code, and interaction code. The backend artifact lives under module/backend so the existing main-module verifier continues to discover the SOYA illustration module independently. Apply this to the existing backend entry in Risu; do not add another active backend.
+
+### soya-v71 삽화 종류 선택
+
+설정 그룹의 `종류`는 `작동 모드` 바로 위에 있습니다. `toggle_lb-xnai.workshop`의 `0`(기본)은 `삽화`, `1`은 `감정 삽화`입니다. 공통 Lua `buildPayload`가 모든 CONTEXT 요청에 `workshop=illustration|emotion`을 담으므로 자동 생성과 버튼 전체 재생성은 같은 선택을 사용합니다. 끄기·자동·수동의 기존 값과 동작은 유지합니다.
+
+서버는 명시된 공방으로 런타임 스냅샷을 만들고 세션 metadata에 `workshop`을 보존합니다. 저장 RAW·개별 재생성·에셋 리롤은 해당 세션의 공방을 사용합니다. 종류 필드가 없는 이전 모듈과 세션은 기존 서버 선택 방식을 유지합니다. 이 연결에는 업데이트된 서버와 v71 모듈이 모두 필요합니다. 플러그인에는 채팅·슬롯 처리나 네트워크 요청을 추가하지 않습니다.
+
+`node module/build_v71_workshop.cjs --build`는 v70을 Toolkit으로 추출해 새 파일로 조립하고, `--check`는 배포본 Lua 문법·종류 설정 순서·요청 필드와 기존 에셋·CSS 보존을 확인합니다.
+
 ### soya-v70 연결 오류 구분
 
 기존 연결 게이트와 생성 경로에서 오류가 발생한 단계를 구분합니다. 모듈 health 실패는 모듈 서버 주소와 대시보드를 안내하고 WebUI URL을 미확인으로 남깁니다. health 통과 후 실제 generateImage 호출의 실패는 Risu WebUI 설정 위치와 서버 생성·Risu 저장 원인을 안내합니다. manifest·컨텍스트·대상 변경·적용 오류는 기존 단계로 유지합니다. 새 요청·상시 폴링·이미지 진단 생성·설정 변경은 추가하지 않습니다. 현재 배포된 PocketRisu 번들의 API 허용 목록에 sdProvider와 webUiUrl이 없으므로 둘 다 오류라고 추정하지 않습니다.
@@ -91,7 +131,9 @@ v69는 검증된 v67에서 추출·재조립했습니다. 기존 v68 작업 파�
 
 ### 자동·수동 작동 모드
 
-모듈의 `toggle_lb-xnai.enabled` 값은 `0=끄기`, `1=자동`, `2=수동`입니다. 기존 `켜기` 설치본의 값 `1`은 자동 모드로 그대로 호환해야 합니다. 수동 모드의 `onOutput`은 최신 답장에 `lb-lazy` 삽화 메뉴만 추가하고 서버 health·manifest·이미지 생성을 호출하지 않습니다. 사용자가 메뉴의 생성 버튼을 눌렀을 때만 기존 연결 확인과 CALL1/2/3 생성 경로로 진입합니다.
+모듈의 `toggle_lb-xnai.illustration.mode` 값은 `0=수동`(기본), `1=자동`, `2=끄기`입니다. `lb-xnai.mode`는 다른 LightBoard 모듈이 이미 사용하는 키이므로 사용하지 않습니다. 새 설치본에서 값이 비어 있으면 수동으로 동작합니다. 이전 키 `toggle_lb-xnai.enabled`는 새 키가 비어 있을 때만 읽으며 `0=끄기`, `1=자동`, `2=수동`으로 해석해 기존 사용자의 선택을 유지합니다. 수동 모드의 `onOutput`은 최신 답장에 `lb-lazy` 삽화 메뉴만 추가하고 서버 health·manifest·이미지 생성을 호출하지 않습니다. 사용자가 메뉴의 생성 버튼을 눌렀을 때만 기존 연결 확인과 CALL1/2/3 생성 경로로 진입합니다.
+
+v73에서는 자동 모드도 대상 답장을 선택한 직후, 연결 확인 전에 같은 `ensureLazyMarker`로 메뉴를 저장합니다. 연결·이미지 생성·결과 회수에 실패해도 메뉴는 남아 수동 재시도할 수 있습니다. 기존 LBDATA 블록을 재사용하고 이미 있는 메뉴는 중복 삽입하지 않습니다. 생성 결과는 기존 대상 보호 검사와 전체 회수 성공 뒤에만 적용합니다.
 
 ### 전 슬롯 애니메이션 이미지의 영속 fallback
 
@@ -225,8 +267,9 @@ soya-v52의 `에셋만 리롤`은 현재 응답에서 일반 삽화 슬롯을 �
 - 주소 저장 전에는 요청하지 않는가
 - 생성 시작 전 연결 확인이 5초 안에 끝나며 실패 시 `generateImage`를 호출하지 않는가
 - generation과 전체·raw·에셋 리롤·개별 재생성 모두 필요한 경우 진행창이 뜨는가
-- 기존 모드 값 `1`이 자동 생성을 계속 수행하는가
-- 수동 모드 값 `2`에서 답장 직후 모듈이 네트워크·이미지 생성을 시작하지 않고 삽화 메뉴만 추가하는가
+- 기존 키 `toggle_lb-xnai.enabled`의 값 `1`이 자동 생성을 계속 수행하는가
+- 작동 모드가 비어 있는 새 설치본이 수동으로 동작하고, 수동 모드에서 답장 직후 네트워크·이미지 생성을 시작하지 않고 삽화 메뉴만 추가하는가
+- 작동 모드 `끄기`에서 생성 버튼이 모드 설정 안내를 표시하고 서버 요청을 시작하지 않는가
 - 수동 모드의 삽화 생성 버튼이 연결 확인 뒤 CALL1/2/3 생성으로 진입하는가
 - 에셋만 리롤이 최초 원본 에셋 선택 LLM 경로를 재사용하고 일반 삽화·Comfy 큐에는 진입하지 않는가
 - 에셋 리롤 성공 시 일반 삽화를 보존하면서 에셋과 슬롯만 바뀌고, 실패나 대상 응답 변경 시 기존 표시가 유지되는가

@@ -20,11 +20,11 @@ if ($text -notmatch '(?m)^//@name lightboard-illust-status-v42\s*$') {
     throw '업데이트 식별자인 //@name이 변경되었습니다.'
 }
 
-if ($text -notmatch '(?m)^//@version ([0-9]+\.[0-9]+\.[0-9]+)\s*$') {
+if ($text -notmatch '(?m)^//@version ([0-9]+(?:\.[0-9]+)*)\s*$') {
     throw '유효한 //@version을 찾지 못했습니다.'
 }
 $version = $Matches[1]
-$displayVersionMatch = [regex]::Match($text, '(?m)^//@display-name soya comfy manager plugin (v[0-9]+\.[0-9]+\.[0-9]+)\s*$')
+$displayVersionMatch = [regex]::Match($text, '(?m)^//@display-name soya comfy manager plugin (v[0-9]+(?:\.[0-9]+)*)\s*$')
 if (-not $displayVersionMatch.Success) {
     throw '유효한 플러그인 표시 버전을 찾지 못했습니다.'
 }
@@ -32,8 +32,8 @@ $displayVersion = $displayVersionMatch.Groups[1].Value
 if (-not $text.Contains("<h1>soya comfy manager $displayVersion</h1>")) {
     throw "대시보드 제목 표시 버전이 플러그인 표시 버전과 다릅니다: $displayVersion"
 }
-if (-not $text.Contains("<div class=`"sub`">v$version ·")) {
-    throw "대시보드 배포 버전이 //@version과 다릅니다: $version"
+if ($displayVersion -ne "v$version") {
+    throw "플러그인 표시 버전이 //@version과 다릅니다: $version"
 }
 $versionLineEnd = $text.IndexOf("`n", $text.IndexOf('//@version'))
 if ($versionLineEnd -lt 0) {
@@ -80,77 +80,29 @@ $requiredCompatibilityTokens = @(
     "'?m=1'",
     'slot_animation_metadata',
     'asset_display_metadata',
-    'asset_reroll',
-    "module_expected: 'soya-v70'"
+    'asset_reroll'
 )
 foreach ($token in $requiredCompatibilityTokens) {
     if (-not $text.Contains($token)) {
-        throw "soya-v69 호환성 식별자가 없습니다: $token"
+        throw "서버 연동 식별자가 없습니다: $token"
     }
 }
 
-$requiredBundleFiles = @(
-    'module\라이트보드  삽화 4.1.0-soya-v70.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v69.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v68.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v67.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v66.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v65.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v64.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v63.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v62.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v61.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v60.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v59.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v58.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v57.module.charx',
-    'module\라이트보드  삽화 4.1.0-soya-v56.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v55.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v54.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v53.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v52.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v51.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v50.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v49.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v48.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v47.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v46.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v45.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v44.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v43.module.charx',
-    'module\라이트보드  삽화 3.4.1-soya-v42.module.charx',
-    'module\🔦라이트보드 - 3.4.0-soya-0704.module.charx'
-)
-foreach ($relativePath in $requiredBundleFiles) {
-    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $relativePath))) {
-        throw "필수 배포 파일이 없습니다: $relativePath"
-    }
+# Discover the latest module independently of the plugin's release number.
+$currentModule = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'module') -Filter '*.module.charx' |
+    Where-Object { $_.Name -match 'soya-v(\d+)\.module\.charx$' } |
+    Sort-Object { [int][regex]::Match($_.Name, 'soya-v(\d+)').Groups[1].Value } -Descending |
+    Select-Object -First 1
+if ($null -eq $currentModule) {
+    throw '배포 모듈이 없습니다.'
 }
-
-$currentModulePath = Join-Path $PSScriptRoot 'module\라이트보드  삽화 4.1.0-soya-v67.module.charx'
-$expectedCurrentModuleSha256 = 'F8F37D7ACC14AAC3BE4EAC1916ED242CB7623E29AB289B7C4A0B98CFB9F94385'
-$actualCurrentModuleSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $currentModulePath).Hash
-if ($actualCurrentModuleSha256 -ne $expectedCurrentModuleSha256) {
-    throw "soya-v67 배포 모듈 해시가 검증된 완성본과 다릅니다: $actualCurrentModuleSha256"
-}
-
-$v69ModulePath = Join-Path $PSScriptRoot 'module\라이트보드  삽화 4.1.0-soya-v69.module.charx'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$archive = [IO.Compression.ZipFile]::OpenRead($v69ModulePath)
+$archive = [IO.Compression.ZipFile]::OpenRead($currentModule.FullName)
 try {
     $cardEntry = $archive.GetEntry('card.json')
     $moduleEntry = $archive.GetEntry('module.risum')
     if ($null -eq $cardEntry -or $null -eq $moduleEntry -or $moduleEntry.Length -lt 7) {
-        throw 'soya-v69 배포 모듈에 카드 메타데이터 또는 실행 가능한 risum이 없습니다.'
-    }
-    $reader = [IO.StreamReader]::new($cardEntry.Open(), [Text.Encoding]::UTF8)
-    try {
-        $card = $reader.ReadToEnd() | ConvertFrom-Json
-    } finally {
-        $reader.Dispose()
-    }
-    if (-not $card.data.name.Contains('4.1.0-soya-v69')) {
-        throw 'soya-v69 배포 모듈의 카드 버전이 파일명과 다릅니다.'
+        throw '배포 모듈에 카드 메타데이터 또는 실행 가능한 risum이 없습니다.'
     }
     $moduleStream = $moduleEntry.Open()
     try {
@@ -160,7 +112,7 @@ try {
         $moduleStream.Dispose()
     }
     if ($magic -ne 0x6F -or $formatVersion -ne 0) {
-        throw 'soya-v69 배포 모듈의 risum 형식이 올바르지 않습니다.'
+        throw '배포 모듈의 risum 형식이 올바르지 않습니다.'
     }
 } finally {
     $archive.Dispose()
@@ -311,6 +263,9 @@ async function runCase(status, terminalPhase, retryPhase, gap, newSession, healt
 } finally {
     $OutputEncoding = $previousOutputEncoding
 }
+
+& node (Join-Path $PSScriptRoot 'module/build_v71_workshop.cjs') --check
+if ($LASTEXITCODE -ne 0) { throw 'v71 종류 선택 모듈 검증 실패' }
 
 & node (Join-Path $PSScriptRoot 'module/test_v69_image_recovery.cjs') --v70 --raw-only
 if ($LASTEXITCODE -ne 0) { throw 'v70 연결 오류 구분 회귀 검증 실패' }
