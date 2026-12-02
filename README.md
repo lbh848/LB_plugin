@@ -8,7 +8,7 @@ RisuAI의 생성 이벤트를 감지해 삽화 서버 진행 상태를 표시하
 
 - `module/라이트보드 삽화 soya-v74.module.charx`: 현재 배포 모듈. 이미지 생성 실패 팝업에서 플러그인의 `RISU 이미지 생성 주소 비교` 확인 경로와 실제 Risu 설정 경로를 단계별로 안내
 - `module/backend/라이트보드 백엔드 5.0.1-soya-v73.module.charx`: 긴 채팅에서 메뉴·마커 편집 지연을 줄인 백엔드 호환 수정본. 기존 백엔드와 중복 활성화하지 않고 교체하여 사용
-- `lightboard_illust_status.js`: Soya Comfy 플러그인 v74. 표시 버전과 자동 업데이트 버전을 같은 번호로 사용
+- `lightboard_illust_status.js`: Soya Comfy 플러그인 v75. 표시 버전과 자동 업데이트 버전을 같은 번호로 사용하며, `설정` 탭에 옵트인 `공방 LLM 중계`(`Risuai.runLLMModel` 브리지)를 포함
 - `module/라이트보드 삽화 soya-v73.module.charx`: 이전 배포 모듈. 라이트보드 백엔드 5.0.1 호환 및 여러 문장 사이에 DRAW POINT 지정 지원
 - `module/라이트보드 삽화 soya-v72.module.charx`: 이전 배포 모듈
 - `module/라이트보드  삽화 4.1.0-soya-v71.module.charx`: 이전 배포 모듈. `종류`에서 `삽화 / 감정 삽화`를 선택하고 해당 공방으로 요청

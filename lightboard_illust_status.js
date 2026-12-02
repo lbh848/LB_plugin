@@ -1,7 +1,7 @@
 //@name lightboard-illust-status-v42
-//@display-name soya comfy manager plugin v74
+//@display-name soya comfy manager plugin v75
 //@api 3.0
-//@version 74
+//@version 75
 //@author soya
 //@update-url https://raw.githubusercontent.com/lbh848/LB_plugin/main/lightboard_illust_status.js
 //@arg END_POINT string Dashboard endpoint prefill (default: empty)
@@ -81,6 +81,31 @@
   const COMPLETION_CONFIRM_POLLS = 3;
   const COMPLETION_DISPLAY_MS = 8000;
   const CHARACTER_SYNC_DEBOUNCE_MS = 150;
+  const PLUGIN_VERSION = '75';
+  const LLM_RELAY_POLL_WAIT_MS = 25000;
+  const LLM_RELAY_POLL_TIMEOUT_MS = 35000;
+  const LLM_RELAY_EVENT_TIMEOUT_MS = 12000;
+  const LLM_RELAY_MAX_CONCURRENT = 2;
+  const LLM_RELAY_DELTA_FLUSH_MS = 180;
+  const LLM_RELAY_DELTA_FLUSH_CHARS = 256;
+  const LLM_RELAY_BACKOFF_MIN_MS = 3000;
+  const LLM_RELAY_BACKOFF_MAX_MS = 15000;
+  const llmRelayClientId = `risu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  let llmRelayGeneration = 0;
+  let llmRelayRetryTimer = null;
+  let llmRelayRetryResolve = null;
+  let llmRelayActiveJobs = 0;
+  const llmRelayActiveReaders = new Set();
+  let llmRelayState = {
+    status: 'off',
+    connected: false,
+    activeJobs: 0,
+    completedCount: 0,
+    errorCount: 0,
+    lastModel: '',
+    lastError: '',
+    lastPollAt: 0,
+  };
   const COMFY_PROMPT_PATH = '/prompt';
   const COMFY_API_PROMPT_PATH = '/api/prompt';
   const ILLUST_REQUEST_MARKERS = [
@@ -103,6 +128,17 @@
   let fetchLogPermissionGranted = false;
   let copyFeedback = '';
   let copyFeedbackTimer = null;
+  const MAX_KNOWN_MODELS = 30;
+  let modelCopyFeedbackId = '';
+  let modelCopyFeedbackTimer = null;
+  let modelLookupState = {
+    checking: false,
+    checkedAt: 0,
+    mainModel: '',
+    subModel: '',
+    note: '',
+    error: '',
+  };
   let imageEndpointCheck = {
     checking: false,
     checkedAt: 0,
@@ -124,6 +160,8 @@
     floatingZIndex: FLOAT_Z_INDEX,
     floatingOffsetX: 14,
     floatingOffsetY: 14,
+    llmRelayEnabled: false,
+    knownModels: [],
   };
   let state = {
     online: false,
@@ -193,6 +231,10 @@
           floatingZIndex: Number.isFinite(Number(stored.floatingZIndex)) ? Number(stored.floatingZIndex) : FLOAT_Z_INDEX,
           floatingOffsetX: Number.isFinite(Number(stored.floatingOffsetX)) ? Number(stored.floatingOffsetX) : 14,
           floatingOffsetY: Number.isFinite(Number(stored.floatingOffsetY)) ? Number(stored.floatingOffsetY) : 14,
+          llmRelayEnabled: stored.llmRelayEnabled === true,
+          knownModels: Array.isArray(stored.knownModels)
+            ? [...new Set(stored.knownModels.map((item) => String(item || '').trim()).filter(Boolean))].slice(0, MAX_KNOWN_MODELS)
+            : [],
         };
       }
     } catch (error) {
@@ -582,18 +624,19 @@
     renderDashboard(true);
   };
 
-  const copyPluginEndpoint = async () => {
-    if (!settings.configured || !baseEndpoint) return;
+  const copyTextToClipboard = async (text) => {
+    const value = String(text || '');
+    if (!value) return false;
     let copied = false;
     try {
       if (typeof navigator !== 'undefined' && navigator?.clipboard?.writeText) {
-        await navigator.clipboard.writeText(baseEndpoint);
+        await navigator.clipboard.writeText(value);
         copied = true;
       }
     } catch (_) {}
     if (!copied && typeof document?.execCommand === 'function') {
       const textarea = document.createElement('textarea');
-      textarea.value = baseEndpoint;
+      textarea.value = value;
       textarea.setAttribute('readonly', '');
       textarea.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
       document.body.appendChild(textarea);
@@ -607,6 +650,12 @@
         textarea.remove();
       }
     }
+    return copied;
+  };
+
+  const copyPluginEndpoint = async () => {
+    if (!settings.configured || !baseEndpoint) return;
+    const copied = await copyTextToClipboard(baseEndpoint);
     copyFeedback = copied ? '주소 복사됨' : '위 주소칸 선택됨 (Ctrl+C)';
     if (copyFeedbackTimer !== null) clearTimeout(copyFeedbackTimer);
     copyFeedbackTimer = setTimeout(() => {
@@ -622,6 +671,181 @@
         endpointInput.select();
       }
     }
+  };
+
+  const sanitizeModelIdCandidate = (value) => {
+    const clean = String(value || '').trim();
+    if (!clean) return '';
+    if (clean === '{{model}}' || clean === '{{axmodel}}') return '';
+    if (clean === 'Risu 메인 모델' || clean === 'Risu 보조 모델') return '';
+    return clean;
+  };
+
+  const rememberKnownModels = async (candidates) => {
+    const incoming = [];
+    for (const raw of Array.isArray(candidates) ? candidates : [candidates]) {
+      const clean = sanitizeModelIdCandidate(raw);
+      if (clean && !incoming.includes(clean)) incoming.push(clean);
+    }
+    if (!incoming.length) return 0;
+    const current = Array.isArray(settings.knownModels) ? settings.knownModels : [];
+    let addedCount = 0;
+    for (const id of incoming) {
+      if (!current.includes(id)) addedCount += 1;
+    }
+    const merged = [...incoming, ...current.filter((id) => !incoming.includes(id))].slice(0, MAX_KNOWN_MODELS);
+    const changed = merged.length !== current.length || merged.some((id, index) => id !== current[index]);
+    if (changed) {
+      settings.knownModels = merged;
+      await saveSettings();
+    }
+    return addedCount;
+  };
+
+  const copyModelId = async (modelId) => {
+    const clean = String(modelId || '').trim();
+    if (!clean) return;
+    const copied = await copyTextToClipboard(clean);
+    modelCopyFeedbackId = copied ? clean : '';
+    if (!copied) {
+      modelLookupState = {
+        ...modelLookupState,
+        error: '클립보드 복사에 실패했습니다. 모델 ID 텍스트를 직접 선택해 복사하세요.',
+      };
+    }
+    if (modelCopyFeedbackTimer !== null) clearTimeout(modelCopyFeedbackTimer);
+    modelCopyFeedbackTimer = setTimeout(() => {
+      modelCopyFeedbackTimer = null;
+      modelCopyFeedbackId = '';
+      renderDashboard();
+    }, 2200);
+    renderDashboard(true);
+  };
+
+  const removeKnownModel = async (modelId) => {
+    const target = String(modelId || '').trim();
+    if (!target || !Array.isArray(settings.knownModels)) return;
+    const next = settings.knownModels.filter((item) => item !== target);
+    if (next.length === settings.knownModels.length) return;
+    settings.knownModels = next;
+    await saveSettings();
+    renderDashboard(true);
+  };
+
+  const clearKnownModels = async () => {
+    if (!Array.isArray(settings.knownModels) || settings.knownModels.length === 0) return;
+    settings.knownModels = [];
+    modelLookupState = { ...modelLookupState, note: '기억된 모델 목록을 비웠습니다.', error: '' };
+    await saveSettings();
+    renderDashboard(true);
+  };
+
+  const inspectCurrentRisuModels = async () => {
+    if (modelLookupState.checking) return;
+    if (typeof Risuai?.parseRisuChat !== 'function') {
+      modelLookupState = {
+        ...modelLookupState,
+        checking: false,
+        checkedAt: Date.now(),
+        note: '',
+        error: '현재 Risu 환경에서 parseRisuChat API를 지원하지 않아 현재 모델 ID를 읽을 수 없습니다.',
+      };
+      renderDashboard(true);
+      return;
+    }
+    modelLookupState = { ...modelLookupState, checking: true, note: '', error: '' };
+    renderDashboard(true);
+    try {
+      const [rawMain, rawSub] = await Promise.all([
+        Risuai.parseRisuChat('{{model}}'),
+        Risuai.parseRisuChat('{{axmodel}}'),
+      ]);
+      const mainModel = sanitizeModelIdCandidate(rawMain);
+      const subModel = sanitizeModelIdCandidate(rawSub);
+      const found = [mainModel, subModel].filter(Boolean);
+      const added = await rememberKnownModels(found);
+      modelLookupState = {
+        checking: false,
+        checkedAt: Date.now(),
+        mainModel,
+        subModel,
+        note: found.length
+          ? `현재 Risu 모델 ID를 확인했습니다${added > 0 ? ` (새로 ${added}개 기록됨)` : ''}.`
+          : '현재 선택된 모델 ID를 확인할 수 없었습니다.',
+        error: '',
+      };
+    } catch (error) {
+      const raw = errorText(error);
+      const needsChat = /No character selected|No active chat found/i.test(raw);
+      modelLookupState = {
+        ...modelLookupState,
+        checking: false,
+        checkedAt: Date.now(),
+        note: '',
+        error: needsChat
+          ? '캐릭터 채팅을 연 상태에서 누르면 현재 메인·보조 모델의 정확한 ID를 읽을 수 있습니다.'
+          : `현재 모델 ID 확인 실패: ${raw}`,
+      };
+    }
+    renderDashboard(true);
+  };
+
+  const inspectModelsFromFetchLogs = async () => {
+    if (modelLookupState.checking) return;
+    modelLookupState = { ...modelLookupState, checking: true, note: '', error: '' };
+    renderDashboard(true);
+    try {
+      const result = await readRisuFetchLogs();
+      if (!result.supported) {
+        modelLookupState = {
+          ...modelLookupState,
+          checking: false,
+          checkedAt: Date.now(),
+          note: '',
+          error: '현재 Risu 환경에서 요청 로그 조회(getFetchLogs)를 지원하지 않습니다.',
+        };
+      } else if (result.logs === null) {
+        modelLookupState = {
+          ...modelLookupState,
+          checking: false,
+          checkedAt: Date.now(),
+          note: '',
+          error: 'Risu 요청 로그 조회 권한이 거부되었습니다. 다시 눌러 권한을 허용해 주세요.',
+        };
+      } else {
+        const ordered = orderLogsNewestFirst(Array.isArray(result.logs) ? result.logs : []);
+        const found = [];
+        for (const entry of ordered) {
+          const rawUrl = String(entry?.url || '').trim();
+          if (!rawUrl.startsWith('plugin://')) continue;
+          const providerName = rawUrl.slice('plugin://'.length).trim();
+          if (!providerName) continue;
+          const modelId = providerName.startsWith('pluginmodel:::')
+            ? providerName
+            : `pluginmodel:::${providerName}`;
+          if (!found.includes(modelId)) found.push(modelId);
+        }
+        const added = await rememberKnownModels(found);
+        modelLookupState = {
+          ...modelLookupState,
+          checking: false,
+          checkedAt: Date.now(),
+          note: found.length
+            ? `최근 호출 로그에서 플러그인 모델 ${found.length}개를 확인했습니다${added > 0 ? ` (새로 ${added}개 기록됨)` : ''}.`
+            : '최근 요청 로그에서 플러그인 모델(Provider Manager 등) 호출 기록을 찾지 못했습니다.',
+          error: '',
+        };
+      }
+    } catch (error) {
+      modelLookupState = {
+        ...modelLookupState,
+        checking: false,
+        checkedAt: Date.now(),
+        note: '',
+        error: `로그 모델 조회 실패: ${errorText(error)}`,
+      };
+    }
+    renderDashboard(true);
   };
 
   const normalizeBotPayload = (payload) => {
@@ -803,6 +1027,397 @@
   const stopTimer = () => {
     if (timer !== null) clearTimeout(timer);
     timer = null;
+  };
+
+  const hasRunLlmApi = () => typeof Risuai?.runLLMModel === 'function';
+
+  const clearLlmRelayRetryTimer = () => {
+    if (llmRelayRetryTimer !== null) {
+      clearTimeout(llmRelayRetryTimer);
+      llmRelayRetryTimer = null;
+    }
+    if (llmRelayRetryResolve) {
+      const resolve = llmRelayRetryResolve;
+      llmRelayRetryResolve = null;
+      resolve();
+    }
+  };
+
+  const waitLlmRelayDelay = (ms, generation) => new Promise((resolve) => {
+    if (generation !== llmRelayGeneration) {
+      resolve();
+      return;
+    }
+    clearLlmRelayRetryTimer();
+    llmRelayRetryResolve = resolve;
+    llmRelayRetryTimer = setTimeout(() => {
+      llmRelayRetryTimer = null;
+      const done = llmRelayRetryResolve;
+      llmRelayRetryResolve = null;
+      if (done) done();
+    }, Math.max(0, ms));
+  });
+
+  const stopLlmRelay = () => {
+    llmRelayGeneration += 1;
+    clearLlmRelayRetryTimer();
+    for (const reader of llmRelayActiveReaders) {
+      try { void reader.cancel(); } catch (_) {}
+    }
+    llmRelayActiveReaders.clear();
+    llmRelayActiveJobs = 0;
+    llmRelayState = {
+      ...llmRelayState,
+      status: 'off',
+      connected: false,
+      activeJobs: 0,
+    };
+  };
+
+  const relayFetchJson = async (pathname, options = {}) => {
+    const method = String(options.method || 'GET').toUpperCase();
+    const requestOptions = {
+      method,
+      networkRoute: 'local_network',
+      requestTimeoutMs: Number(options.timeoutMs) || LLM_RELAY_EVENT_TIMEOUT_MS,
+      logFetch: false,
+    };
+    if (options.body !== undefined) {
+      requestOptions.headers = { 'Content-Type': 'application/json' };
+      requestOptions.body = JSON.stringify(options.body);
+    }
+    const response = await Risuai.nativeFetch(`${baseEndpoint}${pathname}`, requestOptions);
+    if (!response?.ok) {
+      let detail = '';
+      try {
+        const payload = await response.json();
+        detail = String(payload?.error || '');
+      } catch (_) {}
+      if (response?.status === 404) {
+        throw new Error('연결된 Comfy 공방 서버가 LLM 중계 경로를 지원하지 않습니다. 공방 서버를 업데이트·재시작하세요.');
+      }
+      throw new Error(detail || `${pathname} HTTP ${response?.status ?? 'unknown'}`);
+    }
+    const value = await response.json();
+    if (!value || typeof value !== 'object') throw new Error(`${pathname} returned invalid JSON`);
+    return value;
+  };
+
+  const relayPostJobEvent = async (jobId, payload) => {
+    try {
+      return await relayFetchJson(
+        `/api/illustration_context/bridge/llm/job/${encodeURIComponent(jobId)}/event`,
+        {
+          method: 'POST',
+          timeoutMs: LLM_RELAY_EVENT_TIMEOUT_MS,
+          body: {
+            ...payload,
+            client_id: llmRelayClientId,
+            plugin_version: PLUGIN_VERSION,
+          },
+        },
+      );
+    } catch (error) {
+      if (debugEnabled) console.warn(LOG, 'llm_relay.event_post_failed', jobId, errorText(error));
+      return { ok: false, cancel: false };
+    }
+  };
+
+  const normalizeRelayMessages = (rawMessages) => {
+    if (!Array.isArray(rawMessages)) return [];
+    const normalized = [];
+    for (const item of rawMessages) {
+      if (!item || typeof item !== 'object') continue;
+      const roleRaw = String(item.role || 'user').toLowerCase();
+      const role = roleRaw === 'model' ? 'assistant'
+        : (roleRaw === 'system' || roleRaw === 'user' || roleRaw === 'assistant') ? roleRaw : 'user';
+      const entry = {
+        role,
+        content: String(item.content ?? ''),
+      };
+      if (Array.isArray(item.multimodals) && item.multimodals.length > 0) {
+        const multimodals = [];
+        for (const media of item.multimodals) {
+          if (media && typeof media === 'object' && typeof media.base64 === 'string' && media.base64.trim()) {
+            multimodals.push({
+              type: String(media.type || 'image'),
+              base64: media.base64.trim(),
+            });
+          }
+        }
+        if (multimodals.length > 0) entry.multimodals = multimodals;
+      }
+      normalized.push(entry);
+    }
+    return normalized;
+  };
+
+  const extractRisuStreamText = (chunk) => {
+    if (typeof chunk === 'string') return { text: chunk, cumulative: false };
+    if (chunk && typeof chunk === 'object') {
+      if (typeof chunk['0'] === 'string') return { text: chunk['0'], cumulative: true };
+      if (typeof chunk[0] === 'string') return { text: chunk[0], cumulative: true };
+      if (typeof chunk.content === 'string') return { text: chunk.content, cumulative: false };
+      if (typeof chunk.text === 'string') return { text: chunk.text, cumulative: false };
+    }
+    return { text: '', cumulative: false };
+  };
+
+  const executeLlmRelayJob = async (job, generation) => {
+    const jobId = String(job?.job_id || '').trim();
+    if (!jobId) return;
+    llmRelayActiveJobs += 1;
+    llmRelayState = {
+      ...llmRelayState,
+      status: 'busy',
+      activeJobs: llmRelayActiveJobs,
+    };
+    renderDashboard();
+
+    let reader = null;
+    try {
+      const startAck = await relayPostJobEvent(jobId, { type: 'started' });
+      if (startAck?.cancel || generation !== llmRelayGeneration) return;
+
+      const messages = normalizeRelayMessages(job.messages);
+      const mode = job.risu_mode === 'submodel' ? 'submodel' : 'model';
+      const staticModel = String(job.static_model || '').trim();
+      const requestPayload = {
+        messages,
+        allowPlugins: true,
+        mode,
+      };
+      if (staticModel) requestPayload.staticModel = staticModel;
+
+      const result = await Risuai.runLLMModel(requestPayload);
+      if (generation !== llmRelayGeneration) {
+        if (result?.type === 'streaming' && typeof result?.result?.cancel === 'function') {
+          try { void result.result.cancel(); } catch (_) {}
+        }
+        return;
+      }
+
+      const resolvedModel = String(result?.model || staticModel || (mode === 'submodel' ? 'Risu 보조 모델' : 'Risu 메인 모델'));
+
+      if (result?.type === 'streaming' && result.result && typeof result.result.getReader === 'function') {
+        reader = result.result.getReader();
+        llmRelayActiveReaders.add(reader);
+        let accumulated = '';
+        let pendingDelta = '';
+        let lastFlushAt = Date.now();
+        let cancelled = false;
+
+        const flushDelta = async (force = false) => {
+          if (!pendingDelta) return false;
+          const now = Date.now();
+          if (!force && (now - lastFlushAt) < LLM_RELAY_DELTA_FLUSH_MS && pendingDelta.length < LLM_RELAY_DELTA_FLUSH_CHARS) {
+            return false;
+          }
+          const chunkToSend = pendingDelta;
+          pendingDelta = '';
+          lastFlushAt = now;
+          const ack = await relayPostJobEvent(jobId, {
+            type: 'delta',
+            text: chunkToSend,
+            raw: true,
+            model: resolvedModel,
+          });
+          return Boolean(ack?.cancel);
+        };
+
+        while (true) {
+          if (generation !== llmRelayGeneration) {
+            cancelled = true;
+            try { await reader.cancel(); } catch (_) {}
+            break;
+          }
+          const step = await reader.read();
+          if (step.done) break;
+          const extracted = extractRisuStreamText(step.value);
+          if (!extracted.text) continue;
+
+          let delta = '';
+          if (extracted.cumulative) {
+            if (extracted.text.startsWith(accumulated)) {
+              delta = extracted.text.slice(accumulated.length);
+              accumulated = extracted.text;
+            } else {
+              let common = 0;
+              const limit = Math.min(accumulated.length, extracted.text.length);
+              while (common < limit && accumulated[common] === extracted.text[common]) common += 1;
+              delta = extracted.text.slice(common);
+              accumulated = extracted.text;
+            }
+          } else {
+            delta = extracted.text;
+            accumulated += extracted.text;
+          }
+
+          if (delta) {
+            pendingDelta += delta;
+            const shouldCancel = await flushDelta(false);
+            if (shouldCancel || generation !== llmRelayGeneration) {
+              cancelled = true;
+              try { await reader.cancel(); } catch (_) {}
+              break;
+            }
+          }
+        }
+
+        if (!cancelled && generation === llmRelayGeneration) {
+          const shouldCancel = await flushDelta(true);
+          if (!shouldCancel && generation === llmRelayGeneration) {
+            await relayPostJobEvent(jobId, {
+              type: 'done',
+              text: accumulated,
+              raw: true,
+              model: resolvedModel,
+            });
+            llmRelayState = {
+              ...llmRelayState,
+              completedCount: llmRelayState.completedCount + 1,
+              lastModel: resolvedModel,
+              lastError: '',
+            };
+            if (result?.model) void rememberKnownModels([result.model]);
+          }
+        }
+      } else if (result?.type === 'success') {
+        await relayPostJobEvent(jobId, {
+          type: 'done',
+          text: String(result.result ?? ''),
+          raw: true,
+          model: resolvedModel,
+        });
+        llmRelayState = {
+          ...llmRelayState,
+          completedCount: llmRelayState.completedCount + 1,
+          lastModel: resolvedModel,
+          lastError: '',
+        };
+        if (result?.model) void rememberKnownModels([result.model]);
+      } else {
+        const failMessage = String(result?.result || 'RisuAI runLLMModel 호출이 실패했습니다.');
+        await relayPostJobEvent(jobId, {
+          type: 'error',
+          error: failMessage,
+          model: resolvedModel,
+        });
+        llmRelayState = {
+          ...llmRelayState,
+          errorCount: llmRelayState.errorCount + 1,
+          lastError: failMessage.slice(0, 300),
+        };
+      }
+    } catch (error) {
+      const message = errorText(error);
+      if (generation === llmRelayGeneration) {
+        await relayPostJobEvent(jobId, {
+          type: 'error',
+          error: message,
+        });
+        llmRelayState = {
+          ...llmRelayState,
+          errorCount: llmRelayState.errorCount + 1,
+          lastError: message,
+        };
+      }
+    } finally {
+      if (reader) {
+        llmRelayActiveReaders.delete(reader);
+        try { reader.releaseLock(); } catch (_) {}
+      }
+      llmRelayActiveJobs = Math.max(0, llmRelayActiveJobs - 1);
+      if (generation === llmRelayGeneration) {
+        llmRelayState = {
+          ...llmRelayState,
+          activeJobs: llmRelayActiveJobs,
+          status: llmRelayActiveJobs > 0 ? 'busy' : (llmRelayState.connected ? 'waiting' : llmRelayState.status),
+        };
+      }
+      renderDashboard();
+    }
+  };
+
+  const runLlmRelayLoop = async (generation) => {
+    let backoffMs = LLM_RELAY_BACKOFF_MIN_MS;
+    while (generation === llmRelayGeneration && settings.configured && baseEndpoint && settings.llmRelayEnabled) {
+      if (!hasRunLlmApi()) {
+        llmRelayState = {
+          ...llmRelayState,
+          status: 'unsupported',
+          connected: false,
+          lastError: '현재 Risu 환경에서 Risuai.runLLMModel을 지원하지 않습니다.',
+        };
+        renderDashboard();
+        return;
+      }
+      if (llmRelayActiveJobs >= LLM_RELAY_MAX_CONCURRENT) {
+        await waitLlmRelayDelay(400, generation);
+        continue;
+      }
+      if (!llmRelayState.connected && llmRelayState.status !== 'error') {
+        llmRelayState = { ...llmRelayState, status: 'connecting' };
+        renderDashboard();
+      }
+      try {
+        const pollPath = `/api/illustration_context/bridge/llm/poll?client_id=${encodeURIComponent(llmRelayClientId)}&wait_ms=${LLM_RELAY_POLL_WAIT_MS}&plugin_version=${encodeURIComponent(PLUGIN_VERSION)}&run_llm_supported=1`;
+        const payload = await relayFetchJson(pollPath, {
+          method: 'GET',
+          timeoutMs: LLM_RELAY_POLL_TIMEOUT_MS,
+        });
+        if (generation !== llmRelayGeneration) return;
+        backoffMs = LLM_RELAY_BACKOFF_MIN_MS;
+        llmRelayState = {
+          ...llmRelayState,
+          connected: true,
+          status: llmRelayActiveJobs > 0 ? 'busy' : 'waiting',
+          lastPollAt: Date.now(),
+          lastError: llmRelayState.status === 'error' ? '' : llmRelayState.lastError,
+        };
+        renderDashboard();
+        if (payload?.job && payload.job.job_id) {
+          void executeLlmRelayJob(payload.job, generation);
+        }
+      } catch (error) {
+        if (generation !== llmRelayGeneration) return;
+        llmRelayState = {
+          ...llmRelayState,
+          connected: false,
+          status: 'error',
+          lastError: errorText(error),
+        };
+        renderDashboard();
+        await waitLlmRelayDelay(backoffMs, generation);
+        backoffMs = Math.min(LLM_RELAY_BACKOFF_MAX_MS, backoffMs * 2);
+      }
+    }
+  };
+
+  const syncLlmRelayState = () => {
+    if (!settings.configured || !baseEndpoint || !settings.llmRelayEnabled) {
+      stopLlmRelay();
+      return;
+    }
+    if (!hasRunLlmApi()) {
+      stopLlmRelay();
+      llmRelayState = {
+        ...llmRelayState,
+        status: 'unsupported',
+        connected: false,
+        lastError: '현재 Risu 환경에서 Risuai.runLLMModel을 지원하지 않습니다.',
+      };
+      return;
+    }
+    stopLlmRelay();
+    const generation = llmRelayGeneration;
+    llmRelayState = {
+      ...llmRelayState,
+      status: 'connecting',
+      connected: false,
+      lastError: '',
+    };
+    void runLlmRelayLoop(generation);
   };
 
   const shouldContinuePolling = () => settings.configured && Boolean(baseEndpoint) && watchEnabled && (
@@ -1235,6 +1850,36 @@
       || imageEndpointCheck.status === 'wrong_provider';
     const watchBadgeText = watchSawActive ? '활성 추적 중' : armed ? '세션 대기 중' : '자동 감시';
     const watchBadgeTone = watchSawActive ? 'ok' : armed ? 'working' : '';
+    const runLlmSupported = hasRunLlmApi();
+    const relayBadgeText = !settings.llmRelayEnabled
+      ? '꺼짐'
+      : !configured
+        ? '서버 미설정'
+        : !runLlmSupported || llmRelayState.status === 'unsupported'
+          ? '미지원'
+          : llmRelayState.status === 'error'
+            ? '연결 오류'
+            : llmRelayState.activeJobs > 0
+              ? `처리 중 ${llmRelayState.activeJobs}건`
+              : llmRelayState.connected
+                ? '연결됨 · 대기 중'
+                : '연결 시도 중';
+    const relayBadgeTone = !settings.llmRelayEnabled
+      ? ''
+      : !configured || !runLlmSupported || llmRelayState.status === 'unsupported'
+        ? 'warn'
+        : llmRelayState.status === 'error'
+          ? 'error'
+          : llmRelayState.activeJobs > 0
+            ? 'working'
+            : llmRelayState.connected
+              ? 'ok'
+              : 'working';
+    const settingsDotClass = llmRelayState.status === 'error' && settings.llmRelayEnabled
+      ? 'error'
+      : (armed || watchSawActive || (settings.llmRelayEnabled && llmRelayState.connected))
+        ? 'working'
+        : '';
     const botValue = String(botState.draft || '');
     const botNames = [...botState.bots];
     if (botValue && !botNames.includes(botValue)) botNames.unshift(botValue);
@@ -1404,9 +2049,17 @@
         #${ROOT_ID} .bar{height:6px;border-radius:999px;overflow:hidden;background:#1e293b;margin-top:8px}
         #${ROOT_ID} .bar i{display:block;height:100%;background:linear-gradient(90deg,#3b82f6,#34d399);transition:width .2s ease}
         #${ROOT_ID} .session-meta,#${ROOT_ID} .slots{font-size:12px;color:#8fa0bc;margin-top:8px;font-variant-numeric:tabular-nums}
+        #${ROOT_ID} .model-id-list{display:flex;flex-direction:column;gap:6px;margin-top:4px}
+        #${ROOT_ID} .model-id-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid #232f45;border-radius:9px;background:#0c111b}
+        #${ROOT_ID} .model-id-row code{flex:1;min-width:0;user-select:all}
+        #${ROOT_ID} .model-id-actions{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
+        #${ROOT_ID} .compare-item-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px}
+        #${ROOT_ID} .compare-item-head .compare-label{margin-bottom:0}
         #${ROOT_ID} code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#cbd5e1;overflow-wrap:anywhere}
         #${ROOT_ID} .empty{color:#8fa0bc;font-size:13px;padding:26px 14px;text-align:center;border:1px dashed #2b3750;border-radius:10px;background:#0d1320}
         @media(max-width:640px){
+          #${ROOT_ID} .model-id-row{flex-direction:column;align-items:stretch}
+          #${ROOT_ID} .model-id-actions{justify-content:flex-end}
           #${ROOT_ID} .topbar-inner{padding:10px 14px 8px;gap:8px}
           #${ROOT_ID} .tabs-wrap{padding:0 14px 10px}
           #${ROOT_ID} .tab-btn{padding:7px 8px;font-size:12.5px;gap:5px}
@@ -1427,10 +2080,10 @@
           <div class="topbar-inner">
             <div class="title-group">
               <div class="title-row">
-                <h1>soya comfy manager v74</h1>
+                <h1>soya comfy manager v75</h1>
                 <span class="status-badge ${connectionTone}"><span class="dot"></span>${escapeHtml(connectionLabel)}</span>
               </div>
-              <div class="sub">삽화 서버 연결 · 주소 비교 · 진행 상태 관리</div>
+              <div class="sub">삽화 서버 연결 · 주소 비교 · 진행 상태 · LLM 중계</div>
             </div>
             <div class="topbar-actions">
               <button id="lb-v42-refresh" class="btn-secondary" ${configured ? '' : 'disabled'}>새로고침</button>
@@ -1441,7 +2094,7 @@
             <div class="tabs-list" role="tablist" aria-label="대시보드 탭">
               <button id="lb-v42-tab-main" class="tab-btn" role="tab" type="button" aria-selected="${activeDashboardTab === 'main' ? 'true' : 'false'}" aria-controls="lb-v42-panel-main" tabindex="${activeDashboardTab === 'main' ? '0' : '-1'}"><span>메인</span>${mainAlert ? '<span class="tab-dot error" aria-hidden="true"></span>' : ''}</button>
               <button id="lb-v42-tab-history" class="tab-btn" role="tab" type="button" aria-selected="${activeDashboardTab === 'history' ? 'true' : 'false'}" aria-controls="lb-v42-panel-history" tabindex="${activeDashboardTab === 'history' ? '0' : '-1'}"><span>히스토리</span><span class="tab-count ${activeCount > 0 ? 'active' : ''}">${state.sessions.length}</span></button>
-              <button id="lb-v42-tab-settings" class="tab-btn" role="tab" type="button" aria-selected="${activeDashboardTab === 'settings' ? 'true' : 'false'}" aria-controls="lb-v42-panel-settings" tabindex="${activeDashboardTab === 'settings' ? '0' : '-1'}"><span>설정</span>${armed || watchSawActive ? '<span class="tab-dot working" aria-hidden="true"></span>' : ''}</button>
+              <button id="lb-v42-tab-settings" class="tab-btn" role="tab" type="button" aria-selected="${activeDashboardTab === 'settings' ? 'true' : 'false'}" aria-controls="lb-v42-panel-settings" tabindex="${activeDashboardTab === 'settings' ? '0' : '-1'}"><span>설정</span>${settingsDotClass ? `<span class="tab-dot ${settingsDotClass}" aria-hidden="true"></span>` : ''}</button>
             </div>
           </div>
         </header>
@@ -1525,6 +2178,52 @@
                   <button id="lb-v42-disarm" class="btn-danger" ${armed || watchSawActive ? '' : 'disabled'}>감시 중지</button>
                 </div>
                 <small class="field-help">${armed ? '삽화 세션을 기다리는 중입니다.' : watchSawActive ? '활성 삽화 세션을 추적 중입니다.' : '일반 생성과 모듈의 전체·개별 생성 버튼을 자동 감지합니다.'} · 대기 중 요청 없음 (감지 ${Math.round(discoveryPollMs / 1000)}초 / 활성 ${Math.round(pollMs / 1000)}초 · Health 5분 캐시)</small>
+              </div>
+            </section>
+            <section class="card">
+              <div class="card-head">
+                <h2 class="card-title">공방 LLM 중계</h2>
+                <span class="status-badge ${relayBadgeTone}"><span class="dot"></span>${escapeHtml(relayBadgeText)}</span>
+              </div>
+              <div class="setting-row ${configured && runLlmSupported ? '' : 'dimmed'}">
+                <div class="setting-copy">
+                  <label class="setting-title" for="lb-v42-llm-relay-enabled">공방 LLM 중계 활성화</label>
+                  <span class="setting-desc">켜면 Comfy 공방의 「RisuAI 연동 LLM」 슬롯 요청을 이 RisuAI 탭의 모델(Provider Manager · Copilot Manager 포함)로 실행해 돌려줍니다.</span>
+                </div>
+                <label class="switch">
+                  <input id="lb-v42-llm-relay-enabled" type="checkbox" role="switch" ${settings.llmRelayEnabled ? 'checked' : ''} ${!runLlmSupported ? 'disabled' : ''}>
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              ${!runLlmSupported ? '<div class="alert warn"><strong>Risu API 미지원</strong><span>현재 RisuAI 환경에서 Plugin API v3 runLLMModel을 지원하지 않습니다.</span></div>' : ''}
+              ${settings.llmRelayEnabled && !configured ? '<div class="alert warn"><strong>서버 주소 필요</strong><span>메인 탭에서 서버 HTTPS 주소를 저장하면 LLM 중계가 자동으로 연결됩니다.</span></div>' : ''}
+              ${settings.llmRelayEnabled && llmRelayState.lastError ? `<div class="alert error"><strong>최근 중계 오류</strong><span>${escapeHtml(llmRelayState.lastError)}</span></div>` : ''}
+              <small class="field-help">${settings.llmRelayEnabled
+                ? `롱폴링 방식(최대 ${Math.round(LLM_RELAY_POLL_WAIT_MS / 1000)}초 대기 · 동시 ${LLM_RELAY_MAX_CONCURRENT}건) · 완료 ${llmRelayState.completedCount}건 · 오류 ${llmRelayState.errorCount}건${llmRelayState.lastModel ? ` · 최근 모델: ${escapeHtml(llmRelayState.lastModel)}` : ''}`
+                : '기본값은 꺼짐입니다. 끄면 대기 중 LLM 중계 요청을 전혀 보내지 않습니다.'}</small>
+              <div class="divider"></div>
+              <div class="setting-block">
+                <span class="field-label">모델 ID 확인 · 복사</span>
+                <span class="setting-desc">공방의 「고정 모델 ID (선택)」에 붙여 넣을 정확한 Risu 모델 ID를 조회·복사합니다.</span>
+                <div class="btn-row" style="margin-top:0">
+                  <button id="lb-v42-inspect-models" type="button" class="btn-primary" ${modelLookupState.checking ? 'disabled' : ''}>${modelLookupState.checking ? '확인 중...' : '현재 모델 ID 확인'}</button>
+                  <button id="lb-v42-inspect-log-models" type="button" class="btn-secondary" ${modelLookupState.checking ? 'disabled' : ''}>최근 호출 로그에서 불러오기</button>
+                  ${Array.isArray(settings.knownModels) && settings.knownModels.length > 0 ? '<button id="lb-v42-clear-models" type="button" class="btn-danger">목록 비우기</button>' : ''}
+                </div>
+                ${(modelLookupState.mainModel || modelLookupState.subModel) ? `<div class="compare-grid">
+                  <div class="compare-item">
+                    <div class="compare-item-head"><span class="compare-label">현재 메인 모델</span>${modelLookupState.mainModel ? `<button type="button" class="btn-secondary btn-sm lb-v42-copy-model" data-model-id="${escapeHtml(modelLookupState.mainModel)}">${modelCopyFeedbackId === modelLookupState.mainModel ? '복사됨' : '복사'}</button>` : ''}</div>
+                    ${modelLookupState.mainModel ? `<code class="compare-value" style="user-select:all">${escapeHtml(modelLookupState.mainModel)}</code>` : '<span class="compare-value muted">미확인</span>'}
+                  </div>
+                  <div class="compare-item">
+                    <div class="compare-item-head"><span class="compare-label">현재 보조 모델</span>${modelLookupState.subModel ? `<button type="button" class="btn-secondary btn-sm lb-v42-copy-model" data-model-id="${escapeHtml(modelLookupState.subModel)}">${modelCopyFeedbackId === modelLookupState.subModel ? '복사됨' : '복사'}</button>` : ''}</div>
+                    ${modelLookupState.subModel ? `<code class="compare-value" style="user-select:all">${escapeHtml(modelLookupState.subModel)}</code>` : '<span class="compare-value muted">미확인</span>'}
+                  </div>
+                </div>` : ''}
+                ${modelLookupState.note ? `<small class="field-help">${escapeHtml(modelLookupState.note)}</small>` : ''}
+                ${modelLookupState.error ? `<div class="alert warn"><span>${escapeHtml(modelLookupState.error)}</span></div>` : ''}
+                ${Array.isArray(settings.knownModels) && settings.knownModels.length > 0 ? `<div class="model-id-list" aria-label="기억된 Risu 모델 ID 목록">${settings.knownModels.map((modelId) => `<div class="model-id-row"><code>${escapeHtml(modelId)}</code><div class="model-id-actions"><button type="button" class="btn-secondary btn-sm lb-v42-copy-model" data-model-id="${escapeHtml(modelId)}">${modelCopyFeedbackId === modelId ? '복사됨' : '복사'}</button><button type="button" class="btn-danger btn-sm lb-v42-remove-model" data-model-id="${escapeHtml(modelId)}" aria-label="${escapeHtml(modelId)} 삭제">삭제</button></div></div>`).join('')}</div>` : ''}
+                <small class="field-help">원하는 모델을 Risu 메인·보조 모델로 선택해 둔 뒤 「현재 모델 ID 확인」을 누르거나, 한 번 호출한 뒤 「최근 호출 로그에서 불러오기」를 누르면 정확한 ID가 목록에 기록됩니다.</small>
               </div>
             </section>
           </div>` : ''}
@@ -1631,6 +2330,35 @@
       await renderFloatingWindow();
       schedulePoll();
     });
+    document.getElementById('lb-v42-llm-relay-enabled')?.addEventListener('change', async (event) => {
+      const hadFocus = document.activeElement === event.currentTarget;
+      settings.llmRelayEnabled = Boolean(event.currentTarget?.checked);
+      await saveSettings();
+      syncLlmRelayState();
+      renderDashboard(true);
+      if (hadFocus) document.getElementById('lb-v42-llm-relay-enabled')?.focus();
+    });
+    document.getElementById('lb-v42-inspect-models')?.addEventListener('click', () => {
+      void inspectCurrentRisuModels();
+    });
+    document.getElementById('lb-v42-inspect-log-models')?.addEventListener('click', () => {
+      void inspectModelsFromFetchLogs();
+    });
+    document.getElementById('lb-v42-clear-models')?.addEventListener('click', () => {
+      void clearKnownModels();
+    });
+    document.querySelectorAll('.lb-v42-copy-model').forEach((button) => {
+      button.addEventListener('click', (event) => {
+        const modelId = String(event.currentTarget?.getAttribute?.('data-model-id') || '').trim();
+        if (modelId) void copyModelId(modelId);
+      });
+    });
+    document.querySelectorAll('.lb-v42-remove-model').forEach((button) => {
+      button.addEventListener('click', (event) => {
+        const modelId = String(event.currentTarget?.getAttribute?.('data-model-id') || '').trim();
+        if (modelId) void removeKnownModel(modelId);
+      });
+    });
     const bindFloatPositionInput = (id, key, min, max) => {
       const el = document.getElementById(id);
       if (!el) return;
@@ -1690,6 +2418,7 @@
           console.warn(LOG, 'character_endpoint.save_deferred', errorText(error));
         }
         renderDashboard(true);
+        syncLlmRelayState();
         void initIllustrationActionSignalBridge();
         if (fetchLogPermissionGranted) await checkImageEndpoint();
         await poll();
@@ -1944,16 +2673,22 @@
       floating_z_index: settings.floatingZIndex,
       floating_always_visible: settings.floatingAlwaysVisible,
       floating_position: { right: settings.floatingOffsetX, top: settings.floatingOffsetY },
+      llm_relay_enabled: settings.llmRelayEnabled,
+      llm_relay_supported: hasRunLlmApi(),
     }));
     if (settings.configured && baseEndpoint) void initIllustrationActionSignalBridge();
+    if (settings.configured && baseEndpoint && settings.llmRelayEnabled) syncLlmRelayState();
     void renderFloatingWindow();
     await Risuai.onUnload(async () => {
       watchEnabled = false;
       stopTimer();
+      stopLlmRelay();
       if (characterSyncTimer !== null) clearTimeout(characterSyncTimer);
       characterSyncTimer = null;
       if (copyFeedbackTimer !== null) clearTimeout(copyFeedbackTimer);
       copyFeedbackTimer = null;
+      if (modelCopyFeedbackTimer !== null) clearTimeout(modelCopyFeedbackTimer);
+      modelCopyFeedbackTimer = null;
       dashboardOpen = false;
       botSelectInteracting = false;
       dashboardRenderPending = false;
@@ -1982,6 +2717,7 @@
     });
   } catch (error) {
     stopTimer();
+    stopLlmRelay();
     await removeFloatingWindow();
     console.error(LOG, 'plugin.boot_failed', errorText(error));
     try { await Risuai.alertError(`삽화 상태 플러그인 시작 실패:\n${errorText(error)}`); } catch (_) {}

@@ -1,5 +1,14 @@
 # Changelog
 
+## v75
+
+- 플러그인 `설정` 탭에 옵트인 `공방 LLM 중계`(`공방 LLM 중계 활성화`, 기본값 꺼짐) 기능을 추가했습니다.
+- 중계를 켜면 플러그인이 Comfy 공방 서버와 롱폴링(`/api/illustration_context/bridge/llm/poll`)으로 연결되어, 공방의 `RisuAI 연동 LLM` 슬롯 요청을 RisuAI Plugin API v3의 통합 라우터(`Risuai.runLLMModel`)로 실행하고 스트리밍·완료·오류 이벤트를 반환합니다.
+- 별도의 IPC 허용 설정 없이 Risu 메인 모델·보조 모델·고정 모델 ID(`staticModel`)와 Provider Manager·Copilot Manager 등 플러그인 프로바이더, 멀티모달 이미지 입력을 함께 지원합니다.
+- `공방 LLM 중계` 카드에 `모델 ID 확인 · 복사`(`현재 모델 ID 확인`, `최근 호출 로그에서 불러오기`, 기억된 모델 목록 복사·삭제)를 추가해 공방의 `고정 모델 ID (선택)`에 정확한 모델 ID를 바로 복사할 수 있게 했습니다.
+- 기본값은 꺼짐을 유지해 플러그인 가져오기 및 유휴 상태에서 추가 네트워크 요청이나 타이머를 만들지 않으며, `logFetch: false`를 전달해 Risu 최근 요청 로그를 밀어내지 않습니다.
+- 모듈은 변경하지 않았습니다(`soya-v74` 유지).
+
 ## v74
 
 - 플러그인 대시보드에 `RISU 이미지 생성 주소 비교` 영역을 추가해, 삽화 요청 후 `최근 전송 주소 확인` 버튼으로 Risu의 최근 전송 기록(`Risuai.getFetchLogs()`)과 플러그인의 `서버 HTTPS 주소`를 비교합니다.
