@@ -1,7 +1,7 @@
 //@name lightboard-illust-status-v42
-//@display-name soya comfy manager plugin v75
+//@display-name soya comfy manager plugin v76
 //@api 3.0
-//@version 75
+//@version 76
 //@author soya
 //@update-url https://raw.githubusercontent.com/lbh848/LB_plugin/main/lightboard_illust_status.js
 //@arg END_POINT string Dashboard endpoint prefill (default: empty)
@@ -25,6 +25,7 @@
   const ROOT_ID = 'lb-illust-status-v42-root';
   const ROOT_Z_INDEX = 1387;
   const FLOAT_STACK_CLASS = 'lb-illust-v42-floating-stack';
+  const FLOAT_CONTAINER_CLASS = 'lb-illust-v42-floating-container';
   const FLOAT_WINDOW_CLASS = 'lb-illust-v42-floating-window';
   const FLOAT_Z_INDEX = 1261;
   const SETTINGS_KEY = 'lightboard-illust-v42-settings';
@@ -33,14 +34,50 @@
   const LOOKUP_KEY_LENGTH = 24;
   const SLOT_MEDIA_QUERY_LENGTH = '?m=1'.length;
   const MAX_EXACT_SLOT_COUNT = 65;
-  const ACTION_BUTTON_SELECTOR = [
+  const ACTION_BUTTON_SELECTORS = [
     'button[risu-btn^="lb-xnai-regenerate-all/"]',
     'button[risu-btn^="lb-xnai-draw-generate/"]',
     'button[risu-btn^="lb-xnai-generate-all/"]',
     'button[risu-btn^="lb-xnai-reroll-assets/"]',
     'button[risu-btn^="lb-xnai-gen/"]',
     'button[risu-btn^="lb-xnai-edit/"]',
+  ];
+  const ACTION_BUTTON_SELECTOR = ACTION_BUTTON_SELECTORS.join(',');
+  const ACTION_BUTTON_ACTIVE_SELECTOR = ACTION_BUTTON_SELECTORS
+    .map((selector) => `${selector}:active`)
+    .join(',');
+  const ACTION_BUTTON_HOVER_SELECTOR = ACTION_BUTTON_SELECTORS
+    .map((selector) => `${selector}:hover`)
+    .join(',');
+  const ACTION_BUTTON_FOCUS_SELECTOR = ACTION_BUTTON_SELECTORS
+    .map((selector) => `${selector}:focus`)
+    .join(',');
+  const ACTION_BUTTON_PRIORITY_SELECTOR = [
+    '[popover]:popover-open button[risu-btn^="lb-xnai-regenerate-all/"]',
+    '[popover]:popover-open button[risu-btn^="lb-xnai-generate-all/"]',
+    '[popover]:popover-open button[risu-btn^="lb-xnai-reroll-assets/"]',
+    '[popover]:popover-open button[risu-btn^="lb-xnai-gen/"]',
+    '[popover]:popover-open button[risu-btn^="lb-xnai-edit/"]',
+    'button[risu-btn^="lb-xnai-draw-generate/"]',
   ].join(',');
+  const DRAW_GENERATE_BUTTON_SELECTOR = 'button[risu-btn^="lb-xnai-draw-generate/"]';
+  const EASY_EDIT_BUTTON_SELECTOR = 'button[risu-btn^="lb-xnai-edit/"]';
+  const REGENERATE_MENU_BUTTON_SELECTOR = 'button[risu-btn^="lb-xnai-regenerate-all/"]';
+  const ACTION_HIT_TOLERANCE_PX = 4;
+  const ACTION_SCAN_BATCH_SIZE = 12;
+  const ACTION_SIGNAL_DEDUP_MS = 400;
+  const ACTION_BUTTON_SIGNAL_WAIT_MS = 45000;
+  const CACHED_ACTION_RECT_TTL_MS = 60000;
+  const ACTION_RECT_SNAPSHOT_DEBOUNCE_MS = 60;
+  const RECENT_CLICK_MUTATION_WINDOW_MS = 5000;
+  const OUTPUT_POLL_THROTTLE_MS = 500;
+  const DELAYED_MENU_WATCH_MS = 180000;
+  const DELAYED_MENU_DEBOUNCE_MS = 800;
+  const EASY_EDIT_PENDING_MS = 5 * 60 * 1000;
+  const EASY_EDIT_MODAL_DEBOUNCE_MS = 250;
+  const TRANSIENT_FAILURE_KEEP_FLOATING_LIMIT = 3;
+  const MAX_CONSECUTIVE_BACKGROUND_FAILURES = 10;
+  const SIGNAL_LISTENER_OPTIONS = { capture: true, passive: true };
   const LOG = '[illust-status-v42]';
   const SETTINGS_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v4H4z"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><path d="M9 19v2m6-2v2"/></svg>';
 
@@ -60,18 +97,46 @@
   let watchSawActive = false;
   let inactiveConfirmationPolls = 0;
   let lastSignature = '';
+  let cachedMainDoc = null;
+  let mainDocPromise = null;
+  let mainDomPermissionGranted = false;
+  let mainDomPermissionDenied = false;
   let floatingWindow = null;
+  let floatingDomAttempted = false;
+  let floatingDomError = '';
   let floatingUnavailableLogged = false;
   let floatingSignature = '';
+  let lastFloatingRenderKey = '';
+  let floatingRenderPromise = null;
+  let floatingRenderQueued = false;
+  let floatingRenderAllowPrompt = false;
   let completionTimer = null;
   let healthCheckedAt = 0;
   let generationInputHookRegistered = false;
   let generationHookRegistered = false;
   let regenerationObserver = null;
+  let signalBridgeInitPromise = null;
   let regenerationBinding = false;
   let illustrationSignalRoot = null;
   let illustrationSignalListenerId = '';
+  let illustrationClickListenerId = '';
+  let illustrationScrollEndListenerId = '';
   let regenerationBridgeUnavailableLogged = false;
+  let lastActionButtonSignalAt = 0;
+  let lastDocumentClickAt = 0;
+  let cachedActionRects = [];
+  let cachedActionRectsAt = 0;
+  let actionRectSnapshotTimer = null;
+  let lastPollStartedAt = 0;
+  let discoveryEpoch = 0;
+  let preSignalActiveIds = new Set();
+  let consecutivePollFailures = 0;
+  let lastOutputSignalAt = 0;
+  let lastKnownMenuButtonCount = -1;
+  let delayedMenuCheckTimer = null;
+  let pendingEasyEditUntil = 0;
+  let easyEditInputVisible = false;
+  let easyEditModalCheckTimer = null;
   let endpointPersistWarning = '';
   let characterSyncTimer = null;
   let characterSyncPromise = null;
@@ -81,7 +146,7 @@
   const COMPLETION_CONFIRM_POLLS = 3;
   const COMPLETION_DISPLAY_MS = 8000;
   const CHARACTER_SYNC_DEBOUNCE_MS = 150;
-  const PLUGIN_VERSION = '75';
+  const PLUGIN_VERSION = '76';
   const LLM_RELAY_POLL_WAIT_MS = 25000;
   const LLM_RELAY_POLL_TIMEOUT_MS = 35000;
   const LLM_RELAY_EVENT_TIMEOUT_MS = 12000;
@@ -360,7 +425,7 @@
     const requestOptions = {
       method,
       networkRoute: 'local_network',
-      requestTimeoutMs: 8000,
+      requestTimeoutMs: 10000,
       logFetch: false,
     };
     if (options.body !== undefined) {
@@ -1172,6 +1237,9 @@
       status: 'busy',
       activeJobs: llmRelayActiveJobs,
     };
+    if (settings.floatingEnabled && !watchSawActive) {
+      armSessionDiscovery('llm-relay-job', Math.min(signalWaitMs, 10000));
+    }
     renderDashboard();
 
     let reader = null;
@@ -1448,17 +1516,181 @@
     }, 0);
   };
 
+  const releaseSafe = (ref) => {
+    try {
+      if (ref && typeof ref.release === 'function') ref.release();
+    } catch (_) {}
+  };
+
+  const invalidateMainDocument = () => {
+    if (cachedMainDoc) {
+      releaseSafe(cachedMainDoc);
+      cachedMainDoc = null;
+    }
+  };
+
+  const getMainDocument = async ({ allowPromptBehindDashboard = false, forceFresh = false } = {}) => {
+    if (typeof Risuai?.getRootDocument !== 'function') return null;
+    if (forceFresh) invalidateMainDocument();
+    if (cachedMainDoc) return cachedMainDoc;
+    // Never pop Risu's z-50 mainDom permission dialog behind the z-1000 fullscreen dashboard
+    // unless the caller explicitly allows temporarily hiding the fullscreen iframe.
+    if (dashboardOpen && !mainDomPermissionGranted && !allowPromptBehindDashboard) {
+      return null;
+    }
+    if (mainDocPromise) return await mainDocPromise;
+    const task = (async () => {
+      const shouldTemporarilyHide = dashboardOpen
+        && !mainDomPermissionGranted
+        && !mainDomPermissionDenied
+        && allowPromptBehindDashboard
+        && typeof Risuai.hideContainer === 'function'
+        && typeof Risuai.showContainer === 'function';
+      if (shouldTemporarilyHide) {
+        await Risuai.hideContainer();
+      }
+      try {
+        const doc = await Risuai.getRootDocument();
+        if (doc) {
+          cachedMainDoc = doc;
+          mainDomPermissionGranted = true;
+          mainDomPermissionDenied = false;
+          floatingDomError = '';
+        } else {
+          mainDomPermissionDenied = true;
+        }
+        return doc || null;
+      } finally {
+        if (shouldTemporarilyHide && dashboardOpen) {
+          await Risuai.showContainer('fullscreen');
+        }
+      }
+    })();
+    mainDocPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (mainDocPromise === task) mainDocPromise = null;
+    }
+  };
+
   const armSessionDiscovery = (source, waitMs = signalWaitMs) => {
     if (settings.configured && baseEndpoint && settings.floatingEnabled) {
+      const now = Date.now();
+      const wasActive = watchSawActive;
+      const wasAlreadyArmed = !watchSawActive && now < armedUntil;
+      const currentActive = activeSessions();
       watchEnabled = true;
+      discoveryEpoch += 1;
+      // Preserve IDs of any session already active when the fresh signal arrives so
+      // its completion cannot prematurely wipe armedUntil for the newly requested job.
+      preSignalActiveIds = new Set(currentActive.map((session) => session.session_id).filter(Boolean));
       // A fresh signal owns a new discovery window. Previous completion
       // confirmations must not disarm it before the next job reaches the server.
       watchSawActive = false;
       inactiveConfirmationPolls = 0;
-      armedUntil = Math.max(armedUntil, Date.now() + waitMs);
-      pollNow();
+      armedUntil = Math.max(armedUntil, now + waitMs);
+      if ((!illustrationSignalListenerId || !illustrationClickListenerId || !regenerationObserver)
+          && !dashboardOpen && !mainDomPermissionDenied) {
+        void initIllustrationActionSignalBridge();
+      }
+      const throttleStreamingPoll = source === 'generation-output'
+        && state.online
+        && !wasActive
+        && wasAlreadyArmed
+        && lastPollStartedAt > 0
+        && (now - lastPollStartedAt) < OUTPUT_POLL_THROTTLE_MS;
+      if (!throttleStreamingPoll) {
+        if (polling) {
+          pollAgainAfterCurrent = true;
+        } else {
+          pollNow();
+        }
+      }
       if (debugEnabled) console.debug(LOG, 'session.discovery_signal', source);
     }
+  };
+
+  const snapshotMenuButtonCount = async () => {
+    if (!mainDomPermissionGranted || !cachedMainDoc) return;
+    try {
+      const list = await cachedMainDoc.querySelectorAll(REGENERATE_MENU_BUTTON_SELECTOR);
+      try {
+        lastKnownMenuButtonCount = await list.length();
+      } finally {
+        releaseSafe(list);
+      }
+    } catch (_) {}
+  };
+
+  const scheduleDelayedMenuDiscoveryCheck = () => {
+    if (!settings.configured || !baseEndpoint || !settings.floatingEnabled) return;
+    if (!lastOutputSignalAt) return;
+    const now = Date.now();
+    if ((now - lastOutputSignalAt) >= DELAYED_MENU_WATCH_MS) {
+      lastOutputSignalAt = 0;
+      return;
+    }
+    if (watchSawActive || now < armedUntil) return;
+    if (delayedMenuCheckTimer !== null) return;
+    delayedMenuCheckTimer = setTimeout(async () => {
+      delayedMenuCheckTimer = null;
+      if (!settings.configured || !baseEndpoint || !settings.floatingEnabled) return;
+      if (!lastOutputSignalAt || (Date.now() - lastOutputSignalAt) >= DELAYED_MENU_WATCH_MS) {
+        lastOutputSignalAt = 0;
+        return;
+      }
+      if (watchSawActive || Date.now() < armedUntil) return;
+      try {
+        const root = await getMainDocument({ allowPromptBehindDashboard: false });
+        if (!root) return;
+        const list = await root.querySelectorAll(REGENERATE_MENU_BUTTON_SELECTOR);
+        let count = 0;
+        try {
+          count = await list.length();
+        } finally {
+          releaseSafe(list);
+        }
+        const prevCount = lastKnownMenuButtonCount;
+        lastKnownMenuButtonCount = count;
+        if (prevCount >= 0 && count > prevCount) {
+          lastOutputSignalAt = 0;
+          armSessionDiscovery('illustration-delayed-output');
+        }
+      } catch (_) {}
+    }, DELAYED_MENU_DEBOUNCE_MS);
+  };
+
+  const scheduleEasyEditModalCheck = (delay = EASY_EDIT_MODAL_DEBOUNCE_MS) => {
+    if (!settings.configured || !baseEndpoint || !settings.floatingEnabled) return;
+    if (!pendingEasyEditUntil) return;
+    if (Date.now() >= pendingEasyEditUntil) {
+      pendingEasyEditUntil = 0;
+      easyEditInputVisible = false;
+      return;
+    }
+    if (easyEditModalCheckTimer !== null) clearTimeout(easyEditModalCheckTimer);
+    easyEditModalCheckTimer = setTimeout(async () => {
+      easyEditModalCheckTimer = null;
+      if (!pendingEasyEditUntil || Date.now() >= pendingEasyEditUntil) {
+        pendingEasyEditUntil = 0;
+        easyEditInputVisible = false;
+        return;
+      }
+      try {
+        const root = await getMainDocument({ allowPromptBehindDashboard: false });
+        if (!root) return;
+        const inputEl = await root.querySelector('#alert-input');
+        if (inputEl) {
+          releaseSafe(inputEl);
+          easyEditInputVisible = true;
+        } else if (easyEditInputVisible) {
+          easyEditInputVisible = false;
+          pendingEasyEditUntil = 0;
+          armSessionDiscovery('illustration-easy-edit-submit');
+        }
+      } catch (_) {}
+    }, delay);
   };
 
   const generationInputHandler = async (content) => {
@@ -1478,47 +1710,324 @@
     if (!alreadySynchronized) {
       await synchronizeEndpointForCurrentCharacter('generation-input');
     }
+    if (settings.configured && baseEndpoint
+        && !illustrationSignalListenerId && !dashboardOpen && !mainDomPermissionDenied) {
+      void initIllustrationActionSignalBridge();
+    }
+    if (mainDomPermissionGranted) {
+      void snapshotMenuButtonCount();
+    }
     return content;
   };
 
   const generationOutputHandler = (content) => {
+    const now = Date.now();
+    const isFreshOutputCycle = (now - lastOutputSignalAt) > 2000;
+    lastOutputSignalAt = now;
+    if (mainDomPermissionGranted && (lastKnownMenuButtonCount < 0 || isFreshOutputCycle)) {
+      void snapshotMenuButtonCount();
+    }
     armSessionDiscovery('generation-output');
     return content;
   };
 
-  const illustrationActionPointerHandler = async (event) => {
-    const clientX = Number(event?.clientX);
-    const clientY = Number(event?.clientY);
-    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+  const pointHitsRect = (clientX, clientY, rect) => (
+    Boolean(rect)
+    && rect.width > 0
+    && rect.height > 0
+    && clientX >= (rect.left - ACTION_HIT_TOLERANCE_PX)
+    && clientX <= (rect.right + ACTION_HIT_TOLERANCE_PX)
+    && clientY >= (rect.top - ACTION_HIT_TOLERANCE_PX)
+    && clientY <= (rect.bottom + ACTION_HIT_TOLERANCE_PX)
+  );
+
+  const matchCachedActionRect = (clientX, clientY) => {
+    if (!cachedActionRects.length) return null;
+    if ((Date.now() - cachedActionRectsAt) > CACHED_ACTION_RECT_TTL_MS) {
+      cachedActionRects = [];
+      return null;
+    }
+    for (const entry of cachedActionRects) {
+      if (pointHitsRect(clientX, clientY, entry)) {
+        return { matched: true, isEasyEdit: entry.isEasyEdit, stage: 'cached-rect' };
+      }
+    }
+    return null;
+  };
+
+  const refreshCachedActionRects = async () => {
+    if (!settings.configured || !baseEndpoint || !settings.floatingEnabled || !mainDomPermissionGranted) {
+      cachedActionRects = [];
+      return;
+    }
     try {
-      const root = await Risuai.getRootDocument?.();
+      const root = await getMainDocument({ allowPromptBehindDashboard: false });
       if (!root) return;
-      const buttons = await root.querySelectorAll(ACTION_BUTTON_SELECTOR);
-      const length = await buttons.length();
-      for (let index = 0; index < length; index += 1) {
-        const button = await buttons.at(index);
-        if (!button) continue;
-        const rect = await button.getBoundingClientRect();
-        if (!rect || rect.width <= 0 || rect.height <= 0) continue;
-        if (clientX < rect.left || clientX > rect.right
-          || clientY < rect.top || clientY > rect.bottom) continue;
-        armSessionDiscovery('illustration-action-button');
+      let buttons = null;
+      try {
+        buttons = await root.querySelectorAll(ACTION_BUTTON_PRIORITY_SELECTOR);
+      } catch (_) {
+        buttons = await root.querySelectorAll(DRAW_GENERATE_BUTTON_SELECTOR).catch(() => null);
+      }
+      if (!buttons) {
+        cachedActionRects = [];
         return;
       }
-    } catch (error) {
-      if (debugEnabled) console.debug(LOG, 'illustration.pointer_signal_skipped', errorText(error));
+      const nextRects = [];
+      try {
+        const length = await buttons.length();
+        const capped = Math.min(length || 0, 24);
+        if (capped > 0) {
+          const items = await Promise.all(
+            Array.from({ length: capped }, (_, idx) => buttons.at(idx).catch(() => null)),
+          );
+          try {
+            const measured = await Promise.all(items.map(async (btn) => {
+              if (!btn) return null;
+              const [rect, isEasyEdit] = await Promise.all([
+                btn.getBoundingClientRect().catch(() => null),
+                typeof btn.matches === 'function'
+                  ? btn.matches(EASY_EDIT_BUTTON_SELECTOR).catch(() => false)
+                  : Promise.resolve(false),
+              ]);
+              if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+              return {
+                left: rect.left,
+                right: rect.right,
+                top: rect.top,
+                bottom: rect.bottom,
+                width: rect.width,
+                height: rect.height,
+                isEasyEdit,
+              };
+            }));
+            for (const entry of measured) {
+              if (entry) nextRects.push(entry);
+            }
+          } finally {
+            items.forEach(releaseSafe);
+          }
+        }
+      } finally {
+        releaseSafe(buttons);
+      }
+      cachedActionRects = nextRects;
+      cachedActionRectsAt = Date.now();
+    } catch (_) {}
+  };
+
+  const scheduleActionRectSnapshot = (delay = ACTION_RECT_SNAPSHOT_DEBOUNCE_MS) => {
+    if (!settings.configured || !baseEndpoint || !settings.floatingEnabled || !mainDomPermissionGranted) return;
+    if (actionRectSnapshotTimer !== null) clearTimeout(actionRectSnapshotTimer);
+    actionRectSnapshotTimer = setTimeout(() => {
+      actionRectSnapshotTimer = null;
+      void refreshCachedActionRects();
+    }, delay);
+  };
+
+  const inspectButtonCandidate = async (button, clientX, clientY, allowActiveWithoutRect = false) => {
+    if (!button) return null;
+    const hasCoords = Number.isFinite(clientX) && Number.isFinite(clientY) && (clientX !== 0 || clientY !== 0);
+    const [rect, isActive] = await Promise.all([
+      hasCoords ? button.getBoundingClientRect().catch(() => null) : Promise.resolve(null),
+      allowActiveWithoutRect && typeof button.matches === 'function'
+        ? button.matches(':active').catch(() => false)
+        : Promise.resolve(false),
+    ]);
+    const matched = (hasCoords && pointHitsRect(clientX, clientY, rect)) || isActive;
+    if (!matched) return null;
+    const isEasyEdit = typeof button.matches === 'function'
+      ? await button.matches(EASY_EDIT_BUTTON_SELECTOR).catch(() => false)
+      : false;
+    return { matched: true, isEasyEdit };
+  };
+
+  const scanButtonCollection = async (buttons, clientX, clientY, reverse = false) => {
+    if (!buttons) return null;
+    try {
+      const length = await buttons.length();
+      if (!length || length <= 0) return null;
+      const indices = [];
+      if (reverse) {
+        for (let index = length - 1; index >= 0; index -= 1) indices.push(index);
+      } else {
+        for (let index = 0; index < length; index += 1) indices.push(index);
+      }
+      for (let offset = 0; offset < indices.length; offset += ACTION_SCAN_BATCH_SIZE) {
+        const slice = indices.slice(offset, offset + ACTION_SCAN_BATCH_SIZE);
+        const batchButtons = await Promise.all(slice.map((idx) => buttons.at(idx).catch(() => null)));
+        try {
+          const results = await Promise.all(
+            batchButtons.map((btn) => inspectButtonCandidate(btn, clientX, clientY, false)),
+          );
+          const hit = results.find((entry) => entry?.matched);
+          if (hit) return hit;
+        } finally {
+          batchButtons.forEach(releaseSafe);
+        }
+      }
+      return null;
+    } finally {
+      releaseSafe(buttons);
+    }
+  };
+
+  const detectActionButtonHit = async (root, event, eventKind) => {
+    const clientX = Number(event?.clientX);
+    const clientY = Number(event?.clientY);
+    const hasCoords = Number.isFinite(clientX) && Number.isFinite(clientY) && (clientX !== 0 || clientY !== 0);
+
+    // Keyboard activation (Enter/Space) fires click with (0, 0) while the button has :focus.
+    if (eventKind === 'click' && !hasCoords) {
+      const focused = await root.querySelector(ACTION_BUTTON_FOCUS_SELECTOR).catch(() => null);
+      if (focused) {
+        try {
+          const isEasyEdit = typeof focused.matches === 'function'
+            ? await focused.matches(EASY_EDIT_BUTTON_SELECTOR).catch(() => false)
+            : false;
+          return { matched: true, isEasyEdit, stage: 'focus' };
+        } finally {
+          releaseSafe(focused);
+        }
+      }
+      return null;
+    }
+
+    if (!hasCoords) return null;
+
+    // Stage 1A: check :active first (~1-2 RPCs). Matches popover and draw-dialog clicks
+    // immediately before popovertarget or reloadChat removes the element from layout.
+    const activeBtn = await root.querySelector(ACTION_BUTTON_ACTIVE_SELECTOR).catch(() => null);
+    if (activeBtn) {
+      try {
+        const hit = await inspectButtonCandidate(activeBtn, clientX, clientY, true);
+        if (hit) return { ...hit, stage: 'active' };
+      } finally {
+        releaseSafe(activeBtn);
+      }
+    }
+
+    // Stage 1B: check :hover (~1-2 RPCs), verified by pointer coordinates.
+    const hoverBtn = await root.querySelector(ACTION_BUTTON_HOVER_SELECTOR).catch(() => null);
+    if (hoverBtn) {
+      try {
+        const hit = await inspectButtonCandidate(hoverBtn, clientX, clientY, false);
+        if (hit) return { ...hit, stage: 'hover' };
+      } finally {
+        releaseSafe(hoverBtn);
+      }
+    }
+
+    // Stage 2: check only buttons inside currently open popovers or the draw-point dialog.
+    try {
+      const priorityButtons = await root.querySelectorAll(ACTION_BUTTON_PRIORITY_SELECTOR);
+      const priorityHit = await scanButtonCollection(priorityButtons, clientX, clientY, true);
+      if (priorityHit) return { ...priorityHit, stage: 'priority' };
+    } catch (_) {}
+
+    if (eventKind === 'click') return null;
+
+    // Stage 3: scan all action buttons newest-to-oldest in parallel batches.
+    const allButtons = await root.querySelectorAll(ACTION_BUTTON_SELECTOR);
+    const fallbackHit = await scanButtonCollection(allButtons, clientX, clientY, true);
+    return fallbackHit ? { ...fallbackHit, stage: 'reverse-scan' } : null;
+  };
+
+  const handleIllustrationActionEvent = async (event, eventKind) => {
+    if (!settings.configured || !baseEndpoint || !settings.floatingEnabled) return;
+    if (eventKind === 'pointerdown' && (event?.button === 1 || event?.button === 2)) return;
+    const now = Date.now();
+    if (eventKind === 'click') {
+      lastDocumentClickAt = now;
+      scheduleActionRectSnapshot(ACTION_RECT_SNAPSHOT_DEBOUNCE_MS);
+    }
+    if (eventKind === 'click' && (now - lastActionButtonSignalAt) < ACTION_SIGNAL_DEDUP_MS) return;
+    if (pendingEasyEditUntil > now && easyEditInputVisible) {
+      scheduleEasyEditModalCheck(150);
+    }
+    const clientX = Number(event?.clientX);
+    const clientY = Number(event?.clientY);
+    const hasCoords = Number.isFinite(clientX) && Number.isFinite(clientY) && (clientX !== 0 || clientY !== 0);
+
+    // Stage 0 (0ms synchronous, zero RPCs): match against rects pre-snapshotted while the
+    // popover or draw-point dialog was open, so even an instant mobile/trackpad tap that
+    // closes popovertarget before our iframe receives pointerdown never misses.
+    let hit = hasCoords ? matchCachedActionRect(clientX, clientY) : null;
+    if (hit?.matched) {
+      cachedActionRects = [];
+    } else {
+      try {
+        let root = await getMainDocument({ allowPromptBehindDashboard: false });
+        if (!root) return;
+        try {
+          hit = await detectActionButtonHit(root, event, eventKind);
+        } catch (firstError) {
+          root = await getMainDocument({ allowPromptBehindDashboard: false, forceFresh: true });
+          if (!root) throw firstError;
+          hit = await detectActionButtonHit(root, event, eventKind);
+        }
+      } catch (error) {
+        if (debugEnabled) console.debug(LOG, 'illustration.pointer_signal_skipped', errorText(error));
+        return;
+      }
+    }
+    if (!hit?.matched) return;
+    cachedActionRects = [];
+    lastActionButtonSignalAt = Date.now();
+    if (hit.isEasyEdit) {
+      pendingEasyEditUntil = lastActionButtonSignalAt + EASY_EDIT_PENDING_MS;
+      easyEditInputVisible = false;
+      scheduleEasyEditModalCheck(300);
+    }
+    armSessionDiscovery('illustration-action-button', Math.max(signalWaitMs, ACTION_BUTTON_SIGNAL_WAIT_MS));
+    if (debugEnabled) {
+      console.debug(LOG, 'illustration.action_signal_matched', JSON.stringify({
+        eventKind,
+        stage: hit.stage,
+        isEasyEdit: hit.isEasyEdit,
+      }));
+    }
+  };
+
+  const illustrationActionPointerHandler = (event) => {
+    void handleIllustrationActionEvent(event, 'pointerdown');
+  };
+
+  const illustrationActionClickHandler = (event) => {
+    void handleIllustrationActionEvent(event, 'click');
+  };
+
+  const illustrationScrollEndHandler = () => {
+    if (cachedActionRects.length > 0) {
+      scheduleActionRectSnapshot(ACTION_RECT_SNAPSHOT_DEBOUNCE_MS);
     }
   };
 
   const bindIllustrationActionSignal = async (body) => {
-    if (illustrationSignalListenerId || regenerationBinding || !settings.configured || !baseEndpoint) return;
+    if ((illustrationSignalListenerId && illustrationClickListenerId)
+        || regenerationBinding || !settings.configured || !baseEndpoint) return;
     regenerationBinding = true;
     try {
       if (!body) throw new Error('main DOM body unavailable');
-      illustrationSignalListenerId = await body.addEventListener(
-        'pointerdown', illustrationActionPointerHandler,
-      );
-      illustrationSignalRoot = body;
+      const target = illustrationSignalRoot || body;
+      if (!illustrationSignalListenerId) {
+        illustrationSignalListenerId = await target.addEventListener(
+          'pointerdown', illustrationActionPointerHandler, SIGNAL_LISTENER_OPTIONS,
+        );
+      }
+      if (!illustrationClickListenerId) {
+        illustrationClickListenerId = await target.addEventListener(
+          'click', illustrationActionClickHandler, SIGNAL_LISTENER_OPTIONS,
+        );
+      }
+      if (!illustrationScrollEndListenerId) {
+        try {
+          illustrationScrollEndListenerId = await target.addEventListener(
+            'scrollend', illustrationScrollEndHandler, SIGNAL_LISTENER_OPTIONS,
+          );
+        } catch (_) {}
+      }
+      illustrationSignalRoot = target;
       regenerationBridgeUnavailableLogged = false;
     } catch (error) {
       if (!regenerationBridgeUnavailableLogged) {
@@ -1530,81 +2039,184 @@
     }
   };
 
-  const initIllustrationActionSignalBridge = async () => {
-    if (regenerationObserver || !settings.configured || !baseEndpoint) return;
+  const initIllustrationActionSignalBridge = async ({ allowPromptBehindDashboard = false } = {}) => {
+    if (!settings.configured || !baseEndpoint) return;
+    if (illustrationSignalListenerId && illustrationClickListenerId && regenerationObserver) return;
+    if (signalBridgeInitPromise) return await signalBridgeInitPromise;
+    const task = (async () => {
+      let body = null;
+      try {
+        const root = await getMainDocument({ allowPromptBehindDashboard });
+        if (!root) {
+          if (dashboardOpen && !mainDomPermissionGranted && !allowPromptBehindDashboard) return;
+          throw new Error('main DOM access denied');
+        }
+        body = await root.querySelector('body');
+        if (!body) throw new Error('main DOM body unavailable');
+        await synchronizeEndpointForCurrentCharacter('signal-bridge-init');
+        await bindIllustrationActionSignal(body);
+        if (!regenerationObserver) {
+          if (typeof Risuai.createMutationObserver !== 'function') {
+            throw new Error('Risuai.createMutationObserver is unavailable');
+          }
+          const observer = await Risuai.createMutationObserver((mutations) => {
+            releaseSafe(mutations);
+            scheduleEndpointSyncForCurrentCharacter('character-navigation');
+            scheduleDelayedMenuDiscoveryCheck();
+            scheduleEasyEditModalCheck();
+            if (lastDocumentClickAt > 0 && (Date.now() - lastDocumentClickAt) < RECENT_CLICK_MUTATION_WINDOW_MS) {
+              scheduleActionRectSnapshot(150);
+            }
+          });
+          // Risu's SafeMutationObserver wraps mutation.target as SafeElement. A
+          // characterData mutation targets a Text node and crashes that wrapper.
+          await observer.observe(body, { childList: true, subtree: true });
+          regenerationObserver = observer;
+        }
+        if (lastKnownMenuButtonCount < 0) void snapshotMenuButtonCount();
+      } catch (error) {
+        if (!regenerationBridgeUnavailableLogged) {
+          regenerationBridgeUnavailableLogged = true;
+          console.warn(LOG, 'regeneration.signal_bridge_unavailable', errorText(error));
+        }
+      } finally {
+        if (body && body !== illustrationSignalRoot) {
+          releaseSafe(body);
+        }
+      }
+    })();
+    signalBridgeInitPromise = task;
     try {
-      const root = await Risuai.getRootDocument?.();
-      if (!root) throw new Error('main DOM access denied');
-      const body = await root.querySelector('body');
-      if (!body) throw new Error('main DOM body unavailable');
-      await synchronizeEndpointForCurrentCharacter('signal-bridge-init');
-      await bindIllustrationActionSignal(body);
-      if (typeof Risuai.createMutationObserver !== 'function') {
-        throw new Error('Risuai.createMutationObserver is unavailable');
-      }
-      regenerationObserver = await Risuai.createMutationObserver(() => {
-        scheduleEndpointSyncForCurrentCharacter('character-navigation');
-      });
-      // Risu's SafeMutationObserver wraps mutation.target as SafeElement. A
-      // characterData mutation targets a Text node and crashes that wrapper.
-      await regenerationObserver.observe(body, { childList: true, subtree: true });
-    } catch (error) {
-      regenerationObserver = null;
-      if (!regenerationBridgeUnavailableLogged) {
-        regenerationBridgeUnavailableLogged = true;
-        console.warn(LOG, 'regeneration.signal_bridge_unavailable', errorText(error));
-      }
+      await task;
+    } finally {
+      if (signalBridgeInitPromise === task) signalBridgeInitPromise = null;
     }
   };
 
-  const removeFloatingWindow = async () => {
+  const removeFloatingWindowNow = async () => {
     if (completionTimer !== null) clearTimeout(completionTimer);
     completionTimer = null;
     if (floatingWindow) {
       try { await floatingWindow.remove(); } catch (_) {}
+      releaseSafe(floatingWindow);
     }
     floatingWindow = null;
     floatingSignature = '';
+    lastFloatingRenderKey = '';
+    if (!floatingDomAttempted && !mainDomPermissionGranted) return;
     try {
-      const root = await Risuai.getRootDocument?.();
-      const stack = await root?.querySelector?.(`.${FLOAT_STACK_CLASS}`);
-      if (stack) await stack.remove();
+      const root = await getMainDocument({ allowPromptBehindDashboard: false });
+      if (!root) return;
+      const stacks = await root.querySelectorAll(`.${FLOAT_STACK_CLASS}`);
+      try {
+        const length = await stacks.length();
+        for (let index = 0; index < length; index += 1) {
+          const stack = await stacks.at(index);
+          if (stack) {
+            try { await stack.remove(); } catch (_) {}
+            releaseSafe(stack);
+          }
+        }
+      } finally {
+        releaseSafe(stacks);
+      }
     } catch (_) {}
   };
 
-  const ensureFloatingWindow = async () => {
-    const root = await Risuai.getRootDocument?.();
-    if (!root) throw new Error('main DOM access denied');
-    const body = await root.querySelector('body');
-    if (!body) throw new Error('main DOM body unavailable');
-    let stack = await root.querySelector(`.${FLOAT_STACK_CLASS}`);
-    if (!stack) {
-      stack = await root.createElement('div');
-      await stack.addClass(FLOAT_STACK_CLASS);
-      await stack.setInnerHTML(`<div style="position:fixed;top:14px;right:14px;z-index:${FLOAT_Z_INDEX};display:flex;flex-direction:column;gap:10px;pointer-events:none"></div>`);
-      await body.appendChild(stack);
+  const removeFloatingWindow = async () => {
+    while (floatingRenderPromise) {
+      try { await floatingRenderPromise; } catch (_) {}
     }
-    await stack.setStyle('display', '');
-    const container = await root.querySelector(`.${FLOAT_STACK_CLASS} > div`);
-    if (!container) throw new Error('floating stack container unavailable');
-    await container.setStyle('position', 'fixed');
-    await container.setStyle('top', `${settings.floatingOffsetY}px`);
-    await container.setStyle('right', `${settings.floatingOffsetX}px`);
-    await container.setStyle('zIndex', String(settings.floatingZIndex));
-    await container.setStyle('display', 'flex');
-    await container.setStyle('flexDirection', 'column');
-    await container.setStyle('gap', '10px');
-    await container.setStyle('pointerEvents', 'none');
-    floatingWindow = await root.querySelector(`.${FLOAT_STACK_CLASS} > div > .${FLOAT_WINDOW_CLASS}`);
-    if (!floatingWindow) {
-      floatingWindow = await root.createElement('div');
-      await floatingWindow.addClass(FLOAT_WINDOW_CLASS);
-      await container.appendChild(floatingWindow);
-    }
-    return floatingWindow;
+    await removeFloatingWindowNow();
   };
 
-  const renderFloatingWindow = async () => {
+  const ensureFloatingWindow = async (root) => {
+    const body = await root.querySelector('body');
+    if (!body) throw new Error('main DOM body unavailable');
+    let stack = null;
+    let container = null;
+    let win = null;
+    let created = false;
+    try {
+      const allStacks = await root.querySelectorAll(`.${FLOAT_STACK_CLASS}`);
+      try {
+        const count = await allStacks.length();
+        if (count > 1) {
+          for (let index = 1; index < count; index += 1) {
+            const extra = await allStacks.at(index);
+            if (extra) {
+              try { await extra.remove(); } catch (_) {}
+              releaseSafe(extra);
+            }
+          }
+        }
+      } finally {
+        releaseSafe(allStacks);
+      }
+
+      stack = await root.querySelector(`body > .${FLOAT_STACK_CLASS}`);
+      if (!stack) {
+        const stray = await root.querySelector(`.${FLOAT_STACK_CLASS}`);
+        if (stray) {
+          try { await stray.remove(); } catch (_) {}
+          releaseSafe(stray);
+        }
+        stack = await root.createElement('div');
+        await stack.addClass(FLOAT_STACK_CLASS);
+        await body.appendChild(stack);
+        created = true;
+      }
+      await Promise.all([
+        stack.setStyle('display', 'block'),
+        stack.setStyle('visibility', 'visible'),
+        stack.setStyle('opacity', '1'),
+      ]);
+
+      container = await stack.querySelector(`.${FLOAT_CONTAINER_CLASS}`)
+        || await stack.querySelector('div');
+      if (!container) {
+        container = await root.createElement('div');
+        await container.addClass(FLOAT_CONTAINER_CLASS);
+        await stack.appendChild(container);
+        created = true;
+      } else {
+        await container.addClass(FLOAT_CONTAINER_CLASS);
+      }
+      await Promise.all([
+        container.setStyle('position', 'fixed'),
+        container.setStyle('top', `${settings.floatingOffsetY}px`),
+        container.setStyle('right', `${settings.floatingOffsetX}px`),
+        container.setStyle('zIndex', String(settings.floatingZIndex)),
+        container.setStyle('display', 'flex'),
+        container.setStyle('flexDirection', 'column'),
+        container.setStyle('gap', '10px'),
+        container.setStyle('pointerEvents', 'none'),
+        container.setStyle('maxWidth', 'calc(100vw - 24px)'),
+        container.setStyle('visibility', 'visible'),
+        container.setStyle('opacity', '1'),
+      ]);
+
+      win = await container.querySelector(`.${FLOAT_WINDOW_CLASS}`);
+      if (!win) {
+        win = await root.createElement('div');
+        await win.addClass(FLOAT_WINDOW_CLASS);
+        await container.appendChild(win);
+        created = true;
+      }
+      if (floatingWindow && floatingWindow !== win) {
+        releaseSafe(floatingWindow);
+      }
+      floatingWindow = win;
+      floatingDomAttempted = true;
+      return { floating: win, created };
+    } finally {
+      releaseSafe(body);
+      releaseSafe(stack);
+      releaseSafe(container);
+    }
+  };
+
+  const renderFloatingWindowOnce = async (allowPromptBehindDashboard) => {
     const active = activeSessions();
     const activeIds = new Set(active.map((session) => session.session_id));
     const now = Date.now();
@@ -1613,15 +2225,31 @@
     const visible = [...active, ...completed];
     const showAlways = settings.floatingEnabled && settings.floatingAlwaysVisible;
     if (!settings.floatingEnabled || (!showAlways && (!state.online || visible.length === 0))) {
-      await removeFloatingWindow();
+      await removeFloatingWindowNow();
       return;
     }
     if (completionTimer !== null) clearTimeout(completionTimer);
     completionTimer = null;
     try {
-      const floating = await ensureFloatingWindow();
+      let root = await getMainDocument({ allowPromptBehindDashboard });
+      if (!root) {
+        if (dashboardOpen && !mainDomPermissionGranted && !allowPromptBehindDashboard) {
+          return;
+        }
+        throw new Error('main DOM access denied');
+      }
+      let ensured;
+      try {
+        ensured = await ensureFloatingWindow(root);
+      } catch (firstError) {
+        root = await getMainDocument({ allowPromptBehindDashboard, forceFresh: true });
+        if (!root) throw firstError;
+        ensured = await ensureFloatingWindow(root);
+      }
+      const { floating, created } = ensured;
+      let html = '';
       if (visible.length > 0) {
-        const rows = visible.slice(0, 4).map((session) => {
+        html = visible.slice(0, 4).map((session) => {
           const progress = session?.progress || {};
           const timing = sessionTimings.get(session.session_id);
           const finished = !activeIds.has(session.session_id);
@@ -1637,7 +2265,7 @@
           const percent = Math.max(0, Math.min(100, safeNumber(progress.value)));
           const done = Math.max(0, Math.trunc(safeNumber(progress.done)));
           const total = Math.max(0, Math.trunc(safeNumber(progress.total)));
-          return `<div style="min-width:230px;max-width:310px;background:rgb(23 28 39 / 94%);color:#eaf0ff;border:1px solid #39445b;border-left:4px solid ${accent};border-radius:9px;padding:10px 12px;box-shadow:0 10px 28px rgb(0 0 0 / 35%);font:12px/1.45 Inter,system-ui,sans-serif">
+          return `<div style="min-width:230px;max-width:min(310px,calc(100vw - 24px));background:rgb(23 28 39 / 94%);color:#eaf0ff;border:1px solid #39445b;border-left:4px solid ${accent};border-radius:9px;padding:10px 12px;box-shadow:0 10px 28px rgb(0 0 0 / 35%);font:12px/1.45 Inter,system-ui,sans-serif">
             <div style="display:flex;justify-content:space-between;gap:10px"><strong>LightBoard 삽화</strong><span style="color:#9eabc5">${escapeHtml(phase)}</span></div>
             <div style="margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(progress.label || '서버 처리 중')}</div>
             ${!finished && Array.isArray(session.active_llm_nodes) ? session.active_llm_nodes.map((node) => `<div style="margin-top:4px;color:#c8d3ef;overflow-wrap:anywhere">${escapeHtml(node.label || 'LLM')} · ${Number.isFinite(node.tps) ? `${node.tps.toFixed(1)} t/s` : '속도 측정 대기'}</div>`).join('') : ''}
@@ -1646,28 +2274,33 @@
             <div style="margin-top:6px;color:#c8d3ef">${finished ? '전체 소요' : '전체 경과'} ${escapeHtml(timing?.text || '확인 중')}${timing?.observed ? ' · 감지 기준' : ''}</div>
           </div>`;
         }).join('');
-        await floating.setInnerHTML(rows);
         const nextFloatingSignature = visible.map((session) => `${session?.session_id}:${session?.progress?.phase}:${session?.progress?.value}`).join('|');
         if (nextFloatingSignature !== floatingSignature) {
           floatingSignature = nextFloatingSignature;
           console.log(LOG, 'floating.shown', JSON.stringify({ count: active.length, zIndex: settings.floatingZIndex }));
         }
       } else {
-        const placeholder = `<div style="min-width:230px;max-width:310px;background:rgb(23 28 39 / 94%);color:#eaf0ff;border:1px solid #39445b;border-left:4px solid #9eabc5;border-radius:9px;padding:10px 12px;box-shadow:0 10px 28px rgb(0 0 0 / 35%);font:12px/1.45 Inter,system-ui,sans-serif">
+        html = `<div style="min-width:230px;max-width:min(310px,calc(100vw - 24px));background:rgb(23 28 39 / 94%);color:#eaf0ff;border:1px solid #39445b;border-left:4px solid #9eabc5;border-radius:9px;padding:10px 12px;box-shadow:0 10px 28px rgb(0 0 0 / 35%);font:12px/1.45 Inter,system-ui,sans-serif">
           <div style="display:flex;justify-content:space-between;gap:10px"><strong>LightBoard 삽화</strong><span style="color:#9eabc5">대기</span></div>
           <div style="margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">위치 확인용 미리보기 (활성 작업 없음)</div>
           <div style="height:5px;background:#293043;border-radius:99px;overflow:hidden;margin-top:8px"></div>
           <div style="display:flex;justify-content:space-between;color:#9eabc5;margin-top:5px"><span>항상 보이기</span><span>z ${settings.floatingZIndex}</span></div>
         </div>`;
-        await floating.setInnerHTML(placeholder);
         floatingSignature = '';
       }
-      await floating.setStyle('display', 'flex');
-      await floating.setStyle('flexDirection', 'column');
-      await floating.setStyle('gap', '8px');
-      await floating.setStyle('visibility', 'visible');
-      await floating.setStyle('opacity', '1');
-      await floating.setStyle('pointerEvents', 'auto');
+      const nextRenderKey = `${settings.floatingOffsetX}:${settings.floatingOffsetY}:${settings.floatingZIndex}:${html}`;
+      if (created || nextRenderKey !== lastFloatingRenderKey) {
+        await floating.setInnerHTML(html);
+        lastFloatingRenderKey = nextRenderKey;
+      }
+      await Promise.all([
+        floating.setStyle('display', 'flex'),
+        floating.setStyle('flexDirection', 'column'),
+        floating.setStyle('gap', '8px'),
+        floating.setStyle('visibility', 'visible'),
+        floating.setStyle('opacity', '1'),
+        floating.setStyle('pointerEvents', 'auto'),
+      ]);
       if (completed.length > 0) {
         const nextExpiry = Math.min(...completed.map((session) => sessionTimings.get(session.session_id).showUntil));
         // This timer only updates the DOM; completion never adds a server poll.
@@ -1676,13 +2309,46 @@
           void renderFloatingWindow();
         }, Math.max(0, nextExpiry - Date.now()));
       }
+      const hadDomError = Boolean(floatingDomError);
       floatingUnavailableLogged = false;
+      floatingDomError = '';
+      if (hadDomError && dashboardOpen) renderDashboard();
     } catch (error) {
-      floatingWindow = null;
+      if (floatingWindow) {
+        releaseSafe(floatingWindow);
+        floatingWindow = null;
+      }
+      lastFloatingRenderKey = '';
+      const message = errorText(error);
+      const changed = floatingDomError !== message;
+      floatingDomError = message;
       if (!floatingUnavailableLogged) {
         floatingUnavailableLogged = true;
-        console.warn(LOG, 'floating.unavailable', errorText(error));
+        console.warn(LOG, 'floating.unavailable', message);
       }
+      if (changed && dashboardOpen) renderDashboard();
+    }
+  };
+
+  const renderFloatingWindow = async ({ allowPromptBehindDashboard = false } = {}) => {
+    if (allowPromptBehindDashboard) floatingRenderAllowPrompt = true;
+    if (floatingRenderPromise) {
+      floatingRenderQueued = true;
+      return await floatingRenderPromise;
+    }
+    const runner = (async () => {
+      do {
+        floatingRenderQueued = false;
+        const allowPrompt = floatingRenderAllowPrompt;
+        floatingRenderAllowPrompt = false;
+        await renderFloatingWindowOnce(allowPrompt);
+      } while (floatingRenderQueued);
+    })();
+    floatingRenderPromise = runner;
+    try {
+      await runner;
+    } finally {
+      if (floatingRenderPromise === runner) floatingRenderPromise = null;
     }
   };
 
@@ -2080,7 +2746,7 @@
           <div class="topbar-inner">
             <div class="title-group">
               <div class="title-row">
-                <h1>soya comfy manager v75</h1>
+                <h1>soya comfy manager v76</h1>
                 <span class="status-badge ${connectionTone}"><span class="dot"></span>${escapeHtml(connectionLabel)}</span>
               </div>
               <div class="sub">삽화 서버 연결 · 주소 비교 · 진행 상태 · LLM 중계</div>
@@ -2170,6 +2836,7 @@
                 </div>
                 <small class="field-help">다른 플러그인과 겹칠 때 z-index를 낮추세요. 대시보드를 닫아야 플로팅 창이 보입니다.</small>
               </div>
+              ${settings.floatingEnabled && floatingDomError ? `<div class="alert warn"><strong>플로팅 진행창 표시 불가</strong><span>${escapeHtml(/main DOM access denied/i.test(floatingDomError) ? 'RisuAI의 메인 DOM 접근 권한이 거부되어 플로팅 진행창을 표시할 수 없습니다. RisuAI를 새로고침한 뒤 권한 확인창에서 허용을 선택해 주세요.' : floatingDomError)}</span></div>` : ''}
               <div class="divider"></div>
               <div class="setting-block">
                 <span class="field-label">세션 감시 제어</span>
@@ -2249,7 +2916,7 @@
       const focusedId = document.activeElement?.id || '';
       if (focusedId === 'lb-v42-float-z' || focusedId === 'lb-v42-float-x' || focusedId === 'lb-v42-float-y') {
         void saveSettings();
-        void renderFloatingWindow();
+        void renderFloatingWindow({ allowPromptBehindDashboard: true });
       }
       activeDashboardTab = nextTab;
       renderDashboard(true);
@@ -2291,6 +2958,11 @@
       dashboardRenderPending = false;
       lastDashboardHtml = '';
       await Risuai.hideContainer();
+      if (settings.configured && baseEndpoint
+          && (!illustrationSignalListenerId || !illustrationClickListenerId || !regenerationObserver)) {
+        void initIllustrationActionSignalBridge();
+      }
+      void renderFloatingWindow();
       schedulePoll();
     });
     document.getElementById('lb-v42-check-image-endpoint')?.addEventListener('click', () => {
@@ -2321,13 +2993,13 @@
       renderDashboard(true);
       if (hadFocus) document.getElementById('lb-v42-floating-enabled')?.focus();
       await saveSettings();
-      await renderFloatingWindow();
+      await renderFloatingWindow({ allowPromptBehindDashboard: true });
       schedulePoll();
     });
     document.getElementById('lb-v42-float-always')?.addEventListener('change', async (event) => {
       settings.floatingAlwaysVisible = Boolean(event.currentTarget?.checked);
       await saveSettings();
-      await renderFloatingWindow();
+      await renderFloatingWindow({ allowPromptBehindDashboard: true });
       schedulePoll();
     });
     document.getElementById('lb-v42-llm-relay-enabled')?.addEventListener('change', async (event) => {
@@ -2370,7 +3042,7 @@
         const current = document.getElementById(id);
         if (current) current.value = String(settings[key]);
         await saveSettings();
-        await renderFloatingWindow();
+        await renderFloatingWindow({ allowPromptBehindDashboard: true });
       });
       el.addEventListener('blur', () => {
         if (dashboardRenderPending) renderDashboard();
@@ -2389,6 +3061,9 @@
         settings.endpoint = endpoint;
         settings.configured = true;
         watchEnabled = true;
+        discoveryEpoch += 1;
+        preSignalActiveIds.clear();
+        consecutivePollFailures = 0;
         healthCheckedAt = 0;
         manifestCache.clear();
         manifestFailureCache.clear();
@@ -2419,7 +3094,7 @@
         }
         renderDashboard(true);
         syncLlmRelayState();
-        void initIllustrationActionSignalBridge();
+        await initIllustrationActionSignalBridge({ allowPromptBehindDashboard: true });
         if (fetchLogPermissionGranted) await checkImageEndpoint();
         await poll();
         if (!botState.bots.length) await loadBotSelection();
@@ -2436,6 +3111,8 @@
     });
     document.getElementById('lb-v42-arm')?.addEventListener('click', async () => {
       watchEnabled = true;
+      discoveryEpoch += 1;
+      preSignalActiveIds.clear();
       watchSawActive = false;
       inactiveConfirmationPolls = 0;
       armedUntil = Date.now() + (10 * 60 * 1000);
@@ -2445,6 +3122,11 @@
     document.getElementById('lb-v42-disarm')?.addEventListener('click', async () => {
       armedUntil = 0;
       watchSawActive = false;
+      inactiveConfirmationPolls = 0;
+      preSignalActiveIds.clear();
+      pendingEasyEditUntil = 0;
+      easyEditInputVisible = false;
+      lastOutputSignalAt = 0;
       watchEnabled = false;
       stopTimer();
       state = { ...state, sessions: [] };
@@ -2484,6 +3166,8 @@
   async function poll() {
     if (polling || !settings.configured || !baseEndpoint) return;
     polling = true;
+    lastPollStartedAt = Date.now();
+    const pollEpoch = discoveryEpoch;
     stopTimer();
     try {
       const health = await getCompatibleHealth();
@@ -2513,6 +3197,7 @@
       }
       if (!Array.isArray(sessionData?.sessions)) throw new Error('sessions response has no array');
       const sessions = await Promise.all(sessionData.sessions.map(enrichSessionSafely));
+      consecutivePollFailures = 0;
       state = { online: true, error: '', checkedAt: Date.now(), health, sessions };
       const now = state.checkedAt;
       const activeIds = new Set(activeSessions().map((session) => session.session_id));
@@ -2557,19 +3242,46 @@
         const matched = sessions.find((session) => session.session_id === sessionId);
         if (!matched || !isSessionActive(matched)) sessionCancelErrors.delete(sessionId);
       }
-      if (activeSessions().length > 0) {
-        watchSawActive = true;
-        inactiveConfirmationPolls = 0;
-      } else if (watchSawActive) {
-        inactiveConfirmationPolls += 1;
-        if (inactiveConfirmationPolls >= COMPLETION_CONFIRM_POLLS) {
-          watchSawActive = false;
+      if (pollEpoch === discoveryEpoch) {
+        const currentActiveList = activeSessions();
+        if (currentActiveList.length > 0) {
+          if (preSignalActiveIds.size > 0
+              && currentActiveList.some((session) => !preSignalActiveIds.has(session.session_id))) {
+            preSignalActiveIds.clear();
+          }
+          watchSawActive = true;
           inactiveConfirmationPolls = 0;
-          armedUntil = 0;
+        } else if (watchSawActive) {
+          inactiveConfirmationPolls += 1;
+          if (inactiveConfirmationPolls >= COMPLETION_CONFIRM_POLLS) {
+            watchSawActive = false;
+            inactiveConfirmationPolls = 0;
+            if (preSignalActiveIds.size === 0) {
+              armedUntil = 0;
+            } else {
+              preSignalActiveIds.clear();
+            }
+          }
         }
       }
     } catch (error) {
-      state = { ...state, online: false, error: errorText(error), checkedAt: Date.now(), sessions: [] };
+      consecutivePollFailures += 1;
+      const errMsg = errorText(error);
+      const keepActiveFloating = !dashboardOpen
+        && state.online
+        && activeSessions().length > 0
+        && consecutivePollFailures < TRANSIENT_FAILURE_KEEP_FLOATING_LIMIT;
+      if (keepActiveFloating) {
+        state = { ...state, error: errMsg, checkedAt: Date.now() };
+      } else {
+        state = { ...state, online: false, error: errMsg, checkedAt: Date.now(), sessions: [] };
+      }
+      if (!dashboardOpen && watchSawActive && consecutivePollFailures >= MAX_CONSECUTIVE_BACKGROUND_FAILURES) {
+        watchSawActive = false;
+        inactiveConfirmationPolls = 0;
+        armedUntil = 0;
+        preSignalActiveIds.clear();
+      }
     } finally {
       polling = false;
       publishStateChange();
@@ -2616,6 +3328,10 @@
       await checkImageEndpoint();
     }
     if (settings.configured && baseEndpoint) {
+      if (mainDomPermissionGranted
+          && (!illustrationSignalListenerId || !illustrationClickListenerId || !regenerationObserver)) {
+        void initIllustrationActionSignalBridge();
+      }
       await poll();
       if (!botState.bots.length) await loadBotSelection();
     }
@@ -2643,7 +3359,7 @@
       console.warn(LOG, 'generation.output_hook_unavailable; use manual watcher for every run');
     }
     console.log(LOG, 'plugin.boot', JSON.stringify({
-      expected_module_connection_gate_ms: 5000,
+      expected_module_connection_gate_ms: 10000,
       role: 'endpoint-config-and-status-observer',
       initial_health_request: false,
       polling: 'idle=off; generation-signal=discovery; active=fast',
@@ -2676,9 +3392,17 @@
       llm_relay_enabled: settings.llmRelayEnabled,
       llm_relay_supported: hasRunLlmApi(),
     }));
-    if (settings.configured && baseEndpoint) void initIllustrationActionSignalBridge();
     if (settings.configured && baseEndpoint && settings.llmRelayEnabled) syncLlmRelayState();
-    void renderFloatingWindow();
+    void (async () => {
+      if (settings.configured && baseEndpoint) {
+        await initIllustrationActionSignalBridge();
+      }
+      if (settings.floatingEnabled && settings.floatingAlwaysVisible) {
+        await renderFloatingWindow();
+      } else if (mainDomPermissionGranted) {
+        await removeFloatingWindow();
+      }
+    })();
     await Risuai.onUnload(async () => {
       watchEnabled = false;
       stopTimer();
@@ -2689,23 +3413,52 @@
       copyFeedbackTimer = null;
       if (modelCopyFeedbackTimer !== null) clearTimeout(modelCopyFeedbackTimer);
       modelCopyFeedbackTimer = null;
+      if (delayedMenuCheckTimer !== null) clearTimeout(delayedMenuCheckTimer);
+      delayedMenuCheckTimer = null;
+      if (easyEditModalCheckTimer !== null) clearTimeout(easyEditModalCheckTimer);
+      easyEditModalCheckTimer = null;
+      if (actionRectSnapshotTimer !== null) clearTimeout(actionRectSnapshotTimer);
+      actionRectSnapshotTimer = null;
+      cachedActionRects = [];
+      pendingEasyEditUntil = 0;
+      easyEditInputVisible = false;
+      lastOutputSignalAt = 0;
+      preSignalActiveIds.clear();
       dashboardOpen = false;
       botSelectInteracting = false;
       dashboardRenderPending = false;
       lastDashboardHtml = '';
       if (regenerationObserver) {
         try { await regenerationObserver.disconnect(); } catch (_) {}
+        releaseSafe(regenerationObserver);
         regenerationObserver = null;
       }
       if (illustrationSignalRoot && illustrationSignalListenerId) {
         try {
           await illustrationSignalRoot.removeEventListener(
-            'pointerdown', illustrationSignalListenerId,
+            'pointerdown', illustrationSignalListenerId, SIGNAL_LISTENER_OPTIONS,
           );
         } catch (_) {}
       }
+      if (illustrationSignalRoot && illustrationClickListenerId) {
+        try {
+          await illustrationSignalRoot.removeEventListener(
+            'click', illustrationClickListenerId, SIGNAL_LISTENER_OPTIONS,
+          );
+        } catch (_) {}
+      }
+      if (illustrationSignalRoot && illustrationScrollEndListenerId) {
+        try {
+          await illustrationSignalRoot.removeEventListener(
+            'scrollend', illustrationScrollEndListenerId, SIGNAL_LISTENER_OPTIONS,
+          );
+        } catch (_) {}
+      }
+      releaseSafe(illustrationSignalRoot);
       illustrationSignalRoot = null;
       illustrationSignalListenerId = '';
+      illustrationClickListenerId = '';
+      illustrationScrollEndListenerId = '';
       if (generationHookRegistered && typeof Risuai.removeRisuScriptHandler === 'function') {
         try { await Risuai.removeRisuScriptHandler('output', generationOutputHandler); } catch (_) {}
       }
@@ -2713,6 +3466,7 @@
         try { await Risuai.removeRisuScriptHandler('input', generationInputHandler); } catch (_) {}
       }
       await removeFloatingWindow();
+      invalidateMainDocument();
       console.log(LOG, 'plugin.unload');
     });
   } catch (error) {

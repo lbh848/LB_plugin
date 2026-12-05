@@ -4,7 +4,7 @@
 
 ## 파일과 버전
 
-- Current plugin release is v75 (module remains soya-v74 until module changes are requested). The opt-in workshop LLM relay (`공방 LLM 중계`) must stay disabled by default so import and idle states make zero network requests and leave zero timers.
+- Current plugin release is v76 (module remains soya-v74 until module changes are requested). The opt-in workshop LLM relay (`공방 LLM 중계`) must stay disabled by default so import and idle states make zero network requests and leave zero timers.
 
 - 배포 파일은 루트의 `lightboard_illust_status.js` 하나다. 버전별 새 파일을 만들지 않는다.
 - 온라인 업데이트 호환성을 위해 `//@name lightboard-illust-status-v42`를 변경하지 않는다.
