@@ -1,7 +1,7 @@
 //@name lightboard-illust-status-v42
-//@display-name soya comfy manager plugin v81
+//@display-name soya comfy manager plugin v82
 //@api 3.0
-//@version 81
+//@version 82
 //@author soya
 //@update-url https://raw.githubusercontent.com/lbh848/LB_plugin/main/lightboard_illust_status.js
 //@arg END_POINT string Dashboard endpoint prefill (default: empty)
@@ -171,7 +171,7 @@
   const COMPLETION_CONFIRM_POLLS = 3;
   const COMPLETION_DISPLAY_MS = 8000;
   const CHARACTER_SYNC_DEBOUNCE_MS = 500;
-  const PLUGIN_VERSION = '81';
+  const PLUGIN_VERSION = '82';
   const REQUIRED_MODULE_VERSION = 75;
   const REQUIRED_MODULE_LABEL = `soya-v${REQUIRED_MODULE_VERSION}`;
   const LLM_RELAY_POLL_WAIT_MS = 25000;
@@ -3679,7 +3679,7 @@
           <div class="topbar-inner">
             <div class="title-group">
               <div class="title-row">
-                <h1>soya comfy manager v81</h1>
+                <h1>soya comfy manager v82</h1>
                 <span class="status-badge ${connectionTone}"><span class="dot"></span>${escapeHtml(connectionLabel)}</span>
               </div>
               <div class="sub">삽화 서버 연결 · 주소 비교 · 진행 상태 · LLM 중계</div>
