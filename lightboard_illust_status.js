@@ -1,7 +1,7 @@
 //@name lightboard-illust-status-v42
-//@display-name soya comfy manager plugin v76
+//@display-name soya comfy manager plugin v81
 //@api 3.0
-//@version 76
+//@version 81
 //@author soya
 //@update-url https://raw.githubusercontent.com/lbh848/LB_plugin/main/lightboard_illust_status.js
 //@arg END_POINT string Dashboard endpoint prefill (default: empty)
@@ -13,7 +13,7 @@
 // Configuration/status-only companion; module and plugin versions are independent.
 // - Importing the plugin never performs a health or status request.
 // - The plugin-owned HTTPS endpoint is mirrored to each current character on navigation.
-// - Unchanged Risu input/output channels sync configuration and arm session discovery.
+// - Unchanged Risu input/process/output channels sync configuration and arm session discovery.
 // - OUTFIT full regeneration, RAW whole/per-slot generation, original-asset
 //   reroll, and static-image easy-edit buttons arm discovery without reading
 //   their chat-index payloads.
@@ -27,10 +27,29 @@
   const FLOAT_STACK_CLASS = 'lb-illust-v42-floating-stack';
   const FLOAT_CONTAINER_CLASS = 'lb-illust-v42-floating-container';
   const FLOAT_WINDOW_CLASS = 'lb-illust-v42-floating-window';
+  const FLOAT_STATUS_CLASS = 'lb-illust-v42-floating-status';
+  const FLOAT_LEGACY_PREVIEW_CLASS = 'lb-illust-v42-floating-previews';
   const FLOAT_Z_INDEX = 1261;
   const SETTINGS_KEY = 'lightboard-illust-v42-settings';
   const ENDPOINT_VARIABLE_V2 = 'lb-xnai-server-endpoint-v2';
   const ENDPOINT_VARIABLE_LEGACY = 'lb-xnai-server-endpoint';
+  const SIMPLE_ROSTER_VAR = 'lb-xnai-simple-roster-v1';
+  const SIMPLE_CUT_OPEN = '«soya_cut»';
+  const SIMPLE_CUT_CLOSE = '«/soya_cut»';
+  const SIMPLE_CUT_BLOCK_RE = /«soya_cut»([\s\S]*?)«\/soya_cut»/gi;
+  const SIMPLE_THINK_BLOCK_RE = /<(?:Thoughts|think|thinking)\b[^>]*>[\s\S]*?<\/(?:Thoughts|think|thinking)>/gi;
+  const SIMPLE_UNCLOSED_THINK_RE = /<(?:Thoughts|think|thinking)\b[^>]*>[\s\S]*$/i;
+  const SIMPLE_STRONG_WATCH_MS = 2000;
+  const SIMPLE_STRONG_WATCH_FALLBACK_MS = 3500;
+  const SIMPLE_STRONG_WATCH_MAX_MS = 30 * 60 * 1000;
+  const SIMPLE_STRONG_PRE_STREAM_MAX_MS = 5 * 60 * 1000;
+  const SIMPLE_STRONG_IDLE_VERIFY_MS = 20000;
+  const SIMPLE_STRONG_IDLE_FALLBACK_STOP_MS = 90000;
+  const SIMPLE_STRONG_MAX_CONSECUTIVE_ERRORS = 5;
+  const SIMPLE_PROCESS_BURST_MS = 3000;
+  const SIMPLE_ROSTER_POLL_INTERVAL_MS = 60000;
+  const STREAMING_POLL_MIN_MS = 2500;
+  const STREAMING_FLOATING_TICK_MS = 2500;
   const LOOKUP_KEY_LENGTH = 24;
   const SLOT_MEDIA_QUERY_LENGTH = '?m=1'.length;
   const MAX_EXACT_SLOT_COUNT = 65;
@@ -102,17 +121,22 @@
   let mainDomPermissionGranted = false;
   let mainDomPermissionDenied = false;
   let floatingWindow = null;
+  let floatingStatusBox = null;
   let floatingDomAttempted = false;
   let floatingDomError = '';
   let floatingUnavailableLogged = false;
   let floatingSignature = '';
-  let lastFloatingRenderKey = '';
+  let lastFloatingLayoutKey = '';
+  let lastFloatingStatusKey = '';
+  let lastFloatingStructKey = '';
+  let lastFloatingStatusPaintedAt = 0;
   let floatingRenderPromise = null;
   let floatingRenderQueued = false;
   let floatingRenderAllowPrompt = false;
   let completionTimer = null;
   let healthCheckedAt = 0;
   let generationInputHookRegistered = false;
+  let generationProcessHookRegistered = false;
   let generationHookRegistered = false;
   let regenerationObserver = null;
   let signalBridgeInitPromise = null;
@@ -141,12 +165,15 @@
   let characterSyncTimer = null;
   let characterSyncPromise = null;
   let lastSynchronizedCharacterId = '';
+  let lastSynchronizedCharacterIndex = '';
   let lastCharacterSyncError = '';
   const HEALTH_CACHE_MS = 5 * 60 * 1000;
   const COMPLETION_CONFIRM_POLLS = 3;
   const COMPLETION_DISPLAY_MS = 8000;
-  const CHARACTER_SYNC_DEBOUNCE_MS = 150;
-  const PLUGIN_VERSION = '76';
+  const CHARACTER_SYNC_DEBOUNCE_MS = 500;
+  const PLUGIN_VERSION = '81';
+  const REQUIRED_MODULE_VERSION = 75;
+  const REQUIRED_MODULE_LABEL = `soya-v${REQUIRED_MODULE_VERSION}`;
   const LLM_RELAY_POLL_WAIT_MS = 25000;
   const LLM_RELAY_POLL_TIMEOUT_MS = 35000;
   const LLM_RELAY_EVENT_TIMEOUT_MS = 12000;
@@ -243,6 +270,34 @@
     draft: '',
     error: '',
   };
+  let simpleRosterState = {
+    enabled: false,
+    mode: '',
+    revision: '',
+  };
+  let moduleVersionCheck = {
+    checking: false,
+    checkedAt: 0,
+    status: 'idle',
+    detectedVersion: null,
+    detectedVersions: [],
+    legacyBuild: false,
+    operationMode: '',
+    error: '',
+  };
+  let lastSyncedSimpleRosterKey = '';
+  let lastSyncedSimpleRosterEncoded = '';
+  let lastSimpleRosterPollAt = 0;
+  let simpleLiveSessionId = '';
+  let simpleLiveDispatchedCount = 0;
+  let simpleLiveCut0Raw = '';
+  let simpleStrongWatchTimer = null;
+  let simpleStrongWatchActive = false;
+  let simpleStrongWatchToken = 0;
+  let simpleStrongWatchStartedAt = 0;
+  let simpleStrongSawStreaming = false;
+  let simpleTurnBurstAt = 0;
+  let simpleTurnPreparePromise = null;
 
   const errorText = (error) => String(error?.message || error || 'unknown error')
     .replace(/[\r\n\t]+/g, ' ')
@@ -367,13 +422,35 @@
     throw new Error('캐릭터 전환이 끝나지 않아 서버 주소 동기화를 보류했습니다.');
   };
 
+  const recordSynchronizedCharacter = async (characterId) => {
+    lastSynchronizedCharacterId = String(characterId || '');
+    if (typeof Risuai.getCurrentCharacterIndex === 'function') {
+      try {
+        lastSynchronizedCharacterIndex = String(await Risuai.getCurrentCharacterIndex() ?? '');
+      } catch (_) {}
+    }
+  };
+
+  const isCurrentCharacterAlreadySynced = async () => {
+    if (!lastSynchronizedCharacterId && !lastSynchronizedCharacterIndex) return false;
+    if (typeof Risuai.getCurrentCharacterIndex !== 'function') return false;
+    try {
+      const selected = String(await Risuai.getCurrentCharacterIndex() ?? '');
+      if (!selected) return false;
+      return (Boolean(lastSynchronizedCharacterIndex) && selected === lastSynchronizedCharacterIndex)
+        || (Boolean(lastSynchronizedCharacterId) && selected === lastSynchronizedCharacterId);
+    } catch (_) {
+      return false;
+    }
+  };
+
   const synchronizeEndpointForCurrentCharacter = async (source) => {
     if (!settings.configured || !baseEndpoint) return false;
     while (characterSyncPromise) await characterSyncPromise;
     const task = (async () => {
       try {
         const result = await persistEndpointForCurrentCharacter(baseEndpoint);
-        lastSynchronizedCharacterId = result.characterId;
+        await recordSynchronizedCharacter(result.characterId);
         lastCharacterSyncError = '';
         endpointPersistWarning = '';
         if (result.changed || debugEnabled) {
@@ -407,15 +484,12 @@
 
   const scheduleEndpointSyncForCurrentCharacter = (source, delay = CHARACTER_SYNC_DEBOUNCE_MS) => {
     if (!settings.configured || !baseEndpoint) return;
+    if (simpleStrongWatchActive) return;
     if (characterSyncTimer !== null) clearTimeout(characterSyncTimer);
     characterSyncTimer = setTimeout(async () => {
       characterSyncTimer = null;
-      if (lastSynchronizedCharacterId && typeof Risuai.getCurrentCharacterIndex === 'function') {
-        try {
-          const selected = String(await Risuai.getCurrentCharacterIndex() ?? '');
-          if (selected === lastSynchronizedCharacterId) return;
-        } catch (_) {}
-      }
+      if (simpleStrongWatchActive) return;
+      if (await isCurrentCharacterAlreadySynced()) return;
       void synchronizeEndpointForCurrentCharacter(source);
     }, delay);
   };
@@ -941,6 +1015,7 @@
         draft: normalized.selected,
         error: '',
       };
+      void syncSimpleRoster('bot-selection', { force: true });
     } catch (error) {
       botState = { ...botState, loading: false, saving: false, error: errorText(error) };
     }
@@ -965,6 +1040,7 @@
         draft: normalized.selected,
         error: '',
       };
+      void syncSimpleRoster('bot-selection', { force: true });
     } catch (error) {
       botState = {
         ...botState,
@@ -1498,9 +1574,12 @@
   const schedulePoll = () => {
     stopTimer();
     if (!shouldContinuePolling()) return;
-    const delay = state.online && (activeSessions().length > 0 || watchSawActive)
+    let delay = state.online && (activeSessions().length > 0 || watchSawActive)
       ? pollMs
       : discoveryPollMs;
+    if (simpleStrongWatchActive && !dashboardOpen) {
+      delay = Math.max(delay, STREAMING_POLL_MIN_MS);
+    }
     timer = setTimeout(() => {
       timer = null;
       void poll();
@@ -1693,37 +1772,552 @@
     }, delay);
   };
 
-  const generationInputHandler = async (content) => {
-    if (characterSyncTimer !== null) {
-      clearTimeout(characterSyncTimer);
-      characterSyncTimer = null;
-    }
-    let alreadySynchronized = false;
-    if (lastSynchronizedCharacterId && typeof Risuai.getCurrentCharacterIndex === 'function') {
+  const encodeSimpleRosterForCbs = (payload) => {
+    const flat = {
+      enabled: Boolean(payload?.enabled),
+      mode: String(payload?.mode || 'illustration'),
+      kind: String(payload?.kind || 'illustration'),
+      revision: String(payload?.revision || ''),
+      mode_slot: String(payload?.mode_slot || ''),
+      roster_text: String(payload?.roster_text || ''),
+    };
+    const rawJson = JSON.stringify(flat);
+    const inner = rawJson
+      .slice(1, -1)
+      .replace(/::/g, '\\u003a\\u003a')
+      .replace(/\{/g, '\\u007b')
+      .replace(/\}/g, '\\u007d');
+    return `{${inner}}`;
+  };
+
+  const writeSimpleRosterChatVar = async (encodedValue) => {
+    const value = String(encodedValue || '');
+    if (typeof Risuai.parseRisuChat === 'function') {
       try {
-        // Current Risu returns its selected character key here. The actual write
-        // still verifies the stable character.chaId before setCharacter().
-        const selected = String(await Risuai.getCurrentCharacterIndex() ?? '');
-        alreadySynchronized = selected === lastSynchronizedCharacterId;
-      } catch (_) {}
+        // Space before closing "}}" prevents CBS from consuming the JSON's trailing "}".
+        await Risuai.parseRisuChat(`{{setvar::${SIMPLE_ROSTER_VAR}::${value} }}`, {
+          runVar: true,
+          processRegex: false,
+        });
+        return true;
+      } catch (error) {
+        if (debugEnabled) console.debug(LOG, 'simple.roster.setvar_fallback', errorText(error));
+      }
     }
-    if (!alreadySynchronized) {
-      await synchronizeEndpointForCurrentCharacter('generation-input');
+    if (typeof Risuai.getCharacter === 'function' && typeof Risuai.setCharacter === 'function') {
+      try {
+        const charObj = await Risuai.getCharacter();
+        if (charObj && Array.isArray(charObj.chats)) {
+          const page = Number.isInteger(charObj.chatPage) ? charObj.chatPage : 0;
+          const activeChat = charObj.chats[page];
+          if (activeChat && typeof activeChat === 'object') {
+            if (!activeChat.scriptstate || typeof activeChat.scriptstate !== 'object') {
+              activeChat.scriptstate = {};
+            }
+            activeChat.scriptstate[`$${SIMPLE_ROSTER_VAR}`] = value;
+            await Risuai.setCharacter(charObj);
+            return true;
+          }
+        }
+      } catch (error) {
+        if (debugEnabled) console.debug(LOG, 'simple.roster.char_fallback_failed', errorText(error));
+      }
     }
-    if (settings.configured && baseEndpoint
-        && !illustrationSignalListenerId && !dashboardOpen && !mainDomPermissionDenied) {
-      void initIllustrationActionSignalBridge();
+    return false;
+  };
+
+  const currentSimpleRosterScopePrefix = async () => {
+    let charPart = '';
+    if (typeof Risuai.getCurrentCharacterIndex === 'function') {
+      try { charPart = String(await Risuai.getCurrentCharacterIndex() ?? ''); } catch (_) {}
     }
-    if (mainDomPermissionGranted) {
-      void snapshotMenuButtonCount();
+    return charPart;
+  };
+
+  const syncSimpleRoster = async (source, { force = false, ensureHealth = false } = {}) => {
+    if (!settings.configured || !baseEndpoint) return false;
+    let health = state.health;
+    if (ensureHealth && !health) {
+      try {
+        health = await getCompatibleHealth();
+        state = { ...state, online: true, health };
+      } catch (_) {
+        return false;
+      }
     }
+    if (health?.simple_live !== true) return false;
+    try {
+      const canUseConditional = Boolean(simpleRosterState.revision && lastSyncedSimpleRosterEncoded);
+      const rosterPath = canUseConditional
+        ? `/api/illustration_context/bridge/simple-roster?revision=${encodeURIComponent(simpleRosterState.revision)}`
+        : '/api/illustration_context/bridge/simple-roster';
+      const payload = await fetchJson(rosterPath);
+      if (!payload || payload.ok !== true) return false;
+      const revision = String(payload.revision || '');
+      lastSimpleRosterPollAt = Date.now();
+      const prevEnabled = simpleRosterState.enabled;
+      const prevMode = simpleRosterState.mode;
+      simpleRosterState = {
+        enabled: Boolean(payload.enabled),
+        mode: String(payload.mode || ''),
+        revision,
+      };
+      if (dashboardOpen && (prevEnabled !== simpleRosterState.enabled || prevMode !== simpleRosterState.mode)) {
+        renderDashboard();
+      }
+      const encoded = payload.unchanged === true && lastSyncedSimpleRosterEncoded
+        ? lastSyncedSimpleRosterEncoded
+        : encodeSimpleRosterForCbs(payload);
+      lastSyncedSimpleRosterEncoded = encoded;
+      const scopePrefix = await currentSimpleRosterScopePrefix();
+      const targetKey = `${scopePrefix}:${revision}`;
+      if (force || !revision || targetKey !== lastSyncedSimpleRosterKey) {
+        const wrote = await writeSimpleRosterChatVar(encoded);
+        if (wrote) {
+          lastSyncedSimpleRosterKey = targetKey;
+          if (debugEnabled) {
+            console.debug(LOG, 'simple.roster.synced', JSON.stringify({
+              source,
+              unchanged: Boolean(payload.unchanged),
+              enabled: simpleRosterState.enabled,
+              mode: simpleRosterState.mode,
+              revision,
+            }));
+          }
+        }
+      }
+      return true;
+    } catch (error) {
+      if (debugEnabled) console.debug(LOG, 'simple.roster.sync_failed', source, errorText(error));
+      return false;
+    }
+  };
+
+  const stopSimpleStrongStreamWatcher = () => {
+    simpleStrongWatchToken += 1;
+    simpleStrongWatchActive = false;
+    if (simpleStrongWatchTimer !== null) {
+      clearTimeout(simpleStrongWatchTimer);
+      simpleStrongWatchTimer = null;
+    }
+    simpleStrongWatchStartedAt = 0;
+    simpleStrongSawStreaming = false;
+  };
+
+  const cancelCurrentSimpleLiveSession = (reason) => {
+    const sid = simpleLiveSessionId;
+    const count = simpleLiveDispatchedCount;
+    simpleLiveSessionId = '';
+    simpleLiveDispatchedCount = 0;
+    simpleLiveCut0Raw = '';
+    if (!sid || count <= 0 || !settings.configured || !baseEndpoint) return;
+    void fetchJson(`/api/illustration_context/bridge/session/${encodeURIComponent(sid)}/cancel`, {
+      method: 'POST',
+      body: { reason: String(reason || 'live_cut_replaced') },
+    }).catch(() => {});
+  };
+
+  const stripSimpleThinkingBlocks = (text) => String(text || '')
+    .replace(SIMPLE_THINK_BLOCK_RE, '')
+    .replace(SIMPLE_UNCLOSED_THINK_RE, '');
+
+  const extractClosedSimpleCuts = (text) => {
+    if (typeof text !== 'string' || !text.includes(SIMPLE_CUT_CLOSE)) return [];
+    const cleaned = stripSimpleThinkingBlocks(text);
+    if (!cleaned.includes(SIMPLE_CUT_CLOSE)) return [];
+    const cuts = [];
+    let prevEnd = 0;
+    const accParts = [];
+    SIMPLE_CUT_BLOCK_RE.lastIndex = 0;
+    let match;
+    while ((match = SIMPLE_CUT_BLOCK_RE.exec(cleaned)) !== null) {
+      const delta = cleaned.slice(prevEnd, match.index).trim();
+      prevEnd = match.index + match[0].length;
+      if (delta) accParts.push(delta);
+      cuts.push({
+        cut_index: cuts.length,
+        raw: String(match[1] || '').trim(),
+        delta_text: delta,
+        accumulated_text: accParts.join('\n\n'),
+      });
+    }
+    return cuts;
+  };
+
+  const dispatchSimpleCutsFromText = (text) => {
+    if (!settings.configured || !baseEndpoint) return;
+    if (typeof text !== 'string' || !text.includes(SIMPLE_CUT_CLOSE)) return;
+    const cuts = extractClosedSimpleCuts(text);
+    if (!cuts.length) return;
+    const firstRaw = cuts[0].raw;
+    const cut0Changed = Boolean(simpleLiveCut0Raw) && firstRaw !== simpleLiveCut0Raw;
+    const cutCountShrunk = cuts.length < simpleLiveDispatchedCount;
+    if (!simpleLiveSessionId || cut0Changed || cutCountShrunk) {
+      if (simpleLiveSessionId && simpleLiveCut0Raw && (cut0Changed || cutCountShrunk)) {
+        cancelCurrentSimpleLiveSession('reroll_or_new_turn');
+      }
+      simpleLiveSessionId = `live_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      simpleLiveDispatchedCount = 0;
+      simpleLiveCut0Raw = firstRaw;
+    }
+    if (cuts.length <= simpleLiveDispatchedCount) return;
+    const sessionId = simpleLiveSessionId;
+    const startIdx = simpleLiveDispatchedCount;
+    simpleLiveDispatchedCount = cuts.length;
+    for (let idx = startIdx; idx < cuts.length; idx += 1) {
+      const cut = cuts[idx];
+      void fetchJson('/api/illustration_context/bridge/simple-cut', {
+        method: 'POST',
+        body: {
+          session_id: sessionId,
+          cut_index: idx,
+          raw: cut.raw,
+          delta_text: cut.delta_text,
+          accumulated_text: cut.accumulated_text,
+        },
+      }).catch((error) => {
+        if (debugEnabled) console.debug(LOG, 'simple.cut.send_failed', idx, errorText(error));
+      });
+    }
+    armSessionDiscovery('simple-live-cut');
+  };
+
+  const readActiveChatStreamingSnapshot = async () => {
+    if (typeof Risuai.getCharacter !== 'function') {
+      return { known: false, isStreaming: false, lastRole: '', lastData: '' };
+    }
+    try {
+      const charObj = await Risuai.getCharacter();
+      const page = Number.isInteger(charObj?.chatPage) ? charObj.chatPage : 0;
+      const activeChat = Array.isArray(charObj?.chats) ? charObj.chats[page] : null;
+      if (activeChat && typeof activeChat === 'object') {
+        const msgs = Array.isArray(activeChat.message) ? activeChat.message : [];
+        const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+        return {
+          known: true,
+          isStreaming: Boolean(activeChat.isStreaming),
+          lastRole: String(lastMsg?.role || ''),
+          lastData: typeof lastMsg?.data === 'string' ? lastMsg.data : '',
+        };
+      }
+    } catch (_) {}
+    return { known: false, isStreaming: false, lastRole: '', lastData: '' };
+  };
+
+  const startSimpleStrongStreamWatcher = (
+    initialUserText = '',
+    baselineMsgId = null,
+    { expectUserPush = true, baselineMsgLen = -1, source = '' } = {},
+  ) => {
+    stopSimpleStrongStreamWatcher();
+    if (!simpleRosterState.enabled || state.health?.simple_live !== true) return;
+    const useFastCbs = typeof Risuai.parseRisuChat === 'function';
+    if (!useFastCbs && typeof Risuai.getCharacter !== 'function') return;
+    const token = ++simpleStrongWatchToken;
+    simpleStrongWatchActive = true;
+    const intervalMs = useFastCbs ? SIMPLE_STRONG_WATCH_MS : SIMPLE_STRONG_WATCH_FALLBACK_MS;
+    const userBaseline = String(initialUserText || '').trim();
+    const initialBaselineLen = Number.isInteger(baselineMsgLen) && baselineMsgLen >= 0
+      ? baselineMsgLen
+      : -1;
+    simpleStrongWatchStartedAt = Date.now();
+    simpleStrongSawStreaming = false;
+    let lastObservedLen = -1;
+    let candidateMsgLen = -1;
+    let lastGrowthAt = simpleStrongWatchStartedAt;
+    let lastIdleVerifyAt = 0;
+    let consecutiveErrors = 0;
+    if (debugEnabled) {
+      console.debug(LOG, 'simple.strong_watch.started', JSON.stringify({
+        source,
+        useFastCbs,
+        baselineMsgId,
+        expectUserPush,
+        initialBaselineLen,
+      }));
+    }
+
+    const tick = async () => {
+      simpleStrongWatchTimer = null;
+      if (token !== simpleStrongWatchToken || !simpleStrongWatchActive) return;
+      if (!settings.configured || !baseEndpoint || !simpleRosterState.enabled) {
+        stopSimpleStrongStreamWatcher();
+        return;
+      }
+      const now = Date.now();
+      const elapsed = now - simpleStrongWatchStartedAt;
+      if (elapsed > SIMPLE_STRONG_WATCH_MAX_MS) {
+        stopSimpleStrongStreamWatcher();
+        return;
+      }
+      try {
+        if (useFastCbs) {
+          let currentMsgId = null;
+          let latestText = '';
+          if (baselineMsgId !== null && baselineMsgId < 0 && !simpleStrongSawStreaming) {
+            // Avoid evaluating {{lastmessage}} while the chat array is still empty (-1),
+            // which would throw in RisuAI's CBS handler before the first message is pushed.
+            const rawOnlyId = String(await Risuai.parseRisuChat('{{lastmessageid}}', {
+              runVar: false,
+              processRegex: false,
+            }) || '').trim();
+            if (token !== simpleStrongWatchToken || !simpleStrongWatchActive) return;
+            consecutiveErrors = 0;
+            currentMsgId = /^-?\d+$/.test(rawOnlyId) ? Number(rawOnlyId) : null;
+            if (currentMsgId !== null && currentMsgId >= 0) {
+              const rawLast = String(await Risuai.parseRisuChat('{{lastmessage}}', {
+                runVar: false,
+                processRegex: false,
+              }) || '');
+              if (token !== simpleStrongWatchToken || !simpleStrongWatchActive) return;
+              latestText = rawLast;
+            }
+          } else {
+            // Read ONLY the single active message id + string via CBS — avoids deep-cloning
+            // the entire multi-MB character object via getCharacter() on every tick.
+            const combined = String(await Risuai.parseRisuChat('{{lastmessageid}}\n{{lastmessage}}', {
+              runVar: false,
+              processRegex: false,
+            }) || '');
+            if (token !== simpleStrongWatchToken || !simpleStrongWatchActive) return;
+            consecutiveErrors = 0;
+            const nlIdx = combined.indexOf('\n');
+            const rawMsgId = nlIdx >= 0 ? combined.slice(0, nlIdx).trim() : '';
+            latestText = nlIdx >= 0 ? combined.slice(nlIdx + 1) : combined;
+            currentMsgId = /^-?\d+$/.test(rawMsgId) ? Number(rawMsgId) : null;
+          }
+          const trimmed = latestText.trim();
+          const hasReadableText = Boolean(trimmed) && trimmed !== '{{lastmessage}}';
+          let isAssistantStream = false;
+          if (baselineMsgId !== null && currentMsgId !== null) {
+            if (expectUserPush) {
+              if (currentMsgId >= baselineMsgId + 2 && hasReadableText) {
+                isAssistantStream = true;
+              } else if (currentMsgId === baselineMsgId + 1
+                  && hasReadableText
+                  && trimmed !== userBaseline) {
+                if (latestText.includes(SIMPLE_CUT_CLOSE)
+                    || (candidateMsgLen >= 0 && latestText.length !== candidateMsgLen)) {
+                  isAssistantStream = true;
+                } else {
+                  candidateMsgLen = latestText.length;
+                }
+              }
+            } else if (currentMsgId >= baselineMsgId + 1 && hasReadableText) {
+              isAssistantStream = true;
+            } else if (currentMsgId === baselineMsgId
+                && hasReadableText
+                && initialBaselineLen >= 0
+                && latestText.length > initialBaselineLen) {
+              // Continue-response mode appends directly onto the existing last message.
+              isAssistantStream = true;
+            }
+          } else {
+            isAssistantStream = hasReadableText && trimmed !== userBaseline;
+          }
+          if (isAssistantStream) {
+            if (!simpleStrongSawStreaming || latestText.length !== lastObservedLen) {
+              lastObservedLen = latestText.length;
+              lastGrowthAt = now;
+              lastIdleVerifyAt = 0;
+              simpleStrongSawStreaming = true;
+            }
+            dispatchSimpleCutsFromText(latestText);
+            if (simpleStrongSawStreaming && (now - lastGrowthAt) >= SIMPLE_STRONG_IDLE_VERIFY_MS) {
+              if ((now - lastIdleVerifyAt) >= SIMPLE_STRONG_IDLE_VERIFY_MS) {
+                lastIdleVerifyAt = now;
+                const snapshot = await readActiveChatStreamingSnapshot();
+                if (token !== simpleStrongWatchToken || !simpleStrongWatchActive) return;
+                if (snapshot.known) {
+                  if (snapshot.isStreaming) {
+                    if (snapshot.lastRole === 'char' && snapshot.lastData) {
+                      if (snapshot.lastData.length !== lastObservedLen) {
+                        lastObservedLen = snapshot.lastData.length;
+                        lastGrowthAt = Date.now();
+                      }
+                      dispatchSimpleCutsFromText(snapshot.lastData);
+                    }
+                  } else {
+                    if (snapshot.lastRole === 'char' && snapshot.lastData) {
+                      dispatchSimpleCutsFromText(snapshot.lastData);
+                    }
+                    stopSimpleStrongStreamWatcher();
+                    return;
+                  }
+                } else if ((now - lastGrowthAt) >= SIMPLE_STRONG_IDLE_FALLBACK_STOP_MS) {
+                  stopSimpleStrongStreamWatcher();
+                  return;
+                }
+              }
+            }
+          } else if (simpleStrongSawStreaming) {
+            if ((now - lastGrowthAt) >= SIMPLE_STRONG_IDLE_VERIFY_MS
+                && (now - lastIdleVerifyAt) >= SIMPLE_STRONG_IDLE_VERIFY_MS) {
+              lastIdleVerifyAt = now;
+              const snapshot = await readActiveChatStreamingSnapshot();
+              if (token !== simpleStrongWatchToken || !simpleStrongWatchActive) return;
+              if (snapshot.known) {
+                if (!snapshot.isStreaming) {
+                  stopSimpleStrongStreamWatcher();
+                  return;
+                }
+              } else if ((now - lastGrowthAt) >= SIMPLE_STRONG_IDLE_FALLBACK_STOP_MS) {
+                stopSimpleStrongStreamWatcher();
+                return;
+              }
+            }
+          } else if (elapsed >= SIMPLE_STRONG_PRE_STREAM_MAX_MS) {
+            const snapshot = await readActiveChatStreamingSnapshot();
+            if (token !== simpleStrongWatchToken || !simpleStrongWatchActive) return;
+            if (snapshot.known && snapshot.isStreaming) {
+              simpleStrongSawStreaming = true;
+              lastGrowthAt = Date.now();
+              if (snapshot.lastRole === 'char' && snapshot.lastData) {
+                lastObservedLen = snapshot.lastData.length;
+                dispatchSimpleCutsFromText(snapshot.lastData);
+              }
+            } else {
+              stopSimpleStrongStreamWatcher();
+              return;
+            }
+          }
+        } else {
+          const snapshot = await readActiveChatStreamingSnapshot();
+          if (token !== simpleStrongWatchToken || !simpleStrongWatchActive) return;
+          consecutiveErrors = 0;
+          if (snapshot.known && snapshot.isStreaming) {
+            simpleStrongSawStreaming = true;
+            lastGrowthAt = now;
+            if (snapshot.lastRole === 'char' && snapshot.lastData) {
+              dispatchSimpleCutsFromText(snapshot.lastData);
+            }
+          } else if (simpleStrongSawStreaming || elapsed >= SIMPLE_STRONG_PRE_STREAM_MAX_MS) {
+            if (simpleStrongSawStreaming && snapshot.known && snapshot.lastRole === 'char' && snapshot.lastData) {
+              dispatchSimpleCutsFromText(snapshot.lastData);
+            }
+            stopSimpleStrongStreamWatcher();
+            return;
+          }
+        }
+      } catch (error) {
+        if (token !== simpleStrongWatchToken || !simpleStrongWatchActive) return;
+        consecutiveErrors += 1;
+        if (debugEnabled) {
+          console.debug(LOG, 'simple.strong_watch.tick_error', consecutiveErrors, errorText(error));
+        }
+        if (consecutiveErrors >= SIMPLE_STRONG_MAX_CONSECUTIVE_ERRORS) {
+          stopSimpleStrongStreamWatcher();
+          return;
+        }
+      }
+      if (token !== simpleStrongWatchToken || !simpleStrongWatchActive) return;
+      simpleStrongWatchTimer = setTimeout(() => { void tick(); }, intervalMs);
+    };
+
+    simpleStrongWatchTimer = setTimeout(() => { void tick(); }, intervalMs);
+  };
+
+  const prepareGenerationTurn = async (source, { initialUserText = '', expectUserPush = false } = {}) => {
+    while (simpleTurnPreparePromise) {
+      try { await simpleTurnPreparePromise; } catch (_) {}
+    }
+    const task = (async () => {
+      simpleTurnBurstAt = Date.now();
+      if (characterSyncTimer !== null) {
+        clearTimeout(characterSyncTimer);
+        characterSyncTimer = null;
+      }
+      const alreadySynchronized = await isCurrentCharacterAlreadySynced();
+      if (!alreadySynchronized) {
+        await synchronizeEndpointForCurrentCharacter(source);
+      }
+      if (settings.configured && baseEndpoint) {
+        await syncSimpleRoster(source, { force: true, ensureHealth: true });
+        simpleLiveSessionId = '';
+        simpleLiveDispatchedCount = 0;
+        simpleLiveCut0Raw = '';
+        if (simpleRosterState.enabled) {
+          let baselineMsgId = null;
+          let baselineMsgLen = -1;
+          if (typeof Risuai.parseRisuChat === 'function') {
+            try {
+              const rawId = String(await Risuai.parseRisuChat('{{lastmessageid}}', {
+                runVar: false,
+                processRegex: false,
+              }) || '').trim();
+              if (/^-?\d+$/.test(rawId)) {
+                baselineMsgId = Number(rawId);
+                if (!expectUserPush && baselineMsgId >= 0) {
+                  const rawLast = String(await Risuai.parseRisuChat('{{lastmessage}}', {
+                    runVar: false,
+                    processRegex: false,
+                  }) || '');
+                  if (rawLast !== '{{lastmessage}}') {
+                    baselineMsgLen = rawLast.length;
+                  }
+                }
+              }
+            } catch (_) {}
+          }
+          startSimpleStrongStreamWatcher(initialUserText, baselineMsgId, {
+            expectUserPush,
+            baselineMsgLen,
+            source,
+          });
+        } else {
+          stopSimpleStrongStreamWatcher();
+        }
+      }
+      if (settings.configured && baseEndpoint
+          && !illustrationSignalListenerId && !dashboardOpen && !mainDomPermissionDenied) {
+        void initIllustrationActionSignalBridge();
+      }
+      if (mainDomPermissionGranted) {
+        void snapshotMenuButtonCount();
+      }
+    })();
+    simpleTurnPreparePromise = task;
+    try {
+      await task;
+    } finally {
+      if (simpleTurnPreparePromise === task) simpleTurnPreparePromise = null;
+      simpleTurnBurstAt = Date.now();
+    }
+  };
+
+  const generationInputHandler = async (content) => {
+    await prepareGenerationTurn('generation-input', {
+      initialUserText: content,
+      expectUserPush: true,
+    });
     return content;
+  };
+
+  const generationProcessHandler = (content) => {
+    if (!settings.configured || !baseEndpoint) return content;
+    const now = Date.now();
+    if (simpleTurnPreparePromise) {
+      simpleTurnBurstAt = now;
+      return content;
+    }
+    if (simpleTurnBurstAt > 0 && (now - simpleTurnBurstAt) < SIMPLE_PROCESS_BURST_MS) {
+      simpleTurnBurstAt = now;
+      return content;
+    }
+    simpleTurnBurstAt = now;
+    return prepareGenerationTurn('generation-process', {
+      initialUserText: '',
+      expectUserPush: false,
+    }).then(() => content, () => content);
   };
 
   const generationOutputHandler = (content) => {
     const now = Date.now();
     const isFreshOutputCycle = (now - lastOutputSignalAt) > 2000;
     lastOutputSignalAt = now;
+    simpleTurnBurstAt = 0;
+    stopSimpleStrongStreamWatcher();
+    dispatchSimpleCutsFromText(content);
     if (mainDomPermissionGranted && (lastKnownMenuButtonCount < 0 || isFreshOutputCycle)) {
       void snapshotMenuButtonCount();
     }
@@ -2061,6 +2655,7 @@
           }
           const observer = await Risuai.createMutationObserver((mutations) => {
             releaseSafe(mutations);
+            if (simpleStrongWatchActive) return;
             scheduleEndpointSyncForCurrentCharacter('character-navigation');
             scheduleDelayedMenuDiscoveryCheck();
             scheduleEasyEditModalCheck();
@@ -2096,13 +2691,20 @@
   const removeFloatingWindowNow = async () => {
     if (completionTimer !== null) clearTimeout(completionTimer);
     completionTimer = null;
+    if (floatingStatusBox) {
+      releaseSafe(floatingStatusBox);
+      floatingStatusBox = null;
+    }
     if (floatingWindow) {
       try { await floatingWindow.remove(); } catch (_) {}
       releaseSafe(floatingWindow);
     }
     floatingWindow = null;
     floatingSignature = '';
-    lastFloatingRenderKey = '';
+    lastFloatingLayoutKey = '';
+    lastFloatingStatusKey = '';
+    lastFloatingStructKey = '';
+    lastFloatingStatusPaintedAt = 0;
     if (!floatingDomAttempted && !mainDomPermissionGranted) return;
     try {
       const root = await getMainDocument({ allowPromptBehindDashboard: false });
@@ -2131,11 +2733,20 @@
   };
 
   const ensureFloatingWindow = async (root) => {
+    const layoutKey = `${settings.floatingOffsetX}:${settings.floatingOffsetY}:${settings.floatingZIndex}`;
+    if (floatingWindow && floatingStatusBox && lastFloatingLayoutKey === layoutKey) {
+      return {
+        floating: floatingWindow,
+        statusBox: floatingStatusBox,
+        created: false,
+      };
+    }
     const body = await root.querySelector('body');
     if (!body) throw new Error('main DOM body unavailable');
     let stack = null;
     let container = null;
     let win = null;
+    let statusBox = null;
     let created = false;
     try {
       const allStacks = await root.querySelectorAll(`.${FLOAT_STACK_CLASS}`);
@@ -2203,12 +2814,40 @@
         await container.appendChild(win);
         created = true;
       }
-      if (floatingWindow && floatingWindow !== win) {
-        releaseSafe(floatingWindow);
+      await Promise.all([
+        win.setStyle('display', 'flex'),
+        win.setStyle('flexDirection', 'column'),
+        win.setStyle('gap', '8px'),
+        win.setStyle('visibility', 'visible'),
+        win.setStyle('opacity', '1'),
+        win.setStyle('pointerEvents', 'auto'),
+      ]);
+
+      statusBox = await win.querySelector(`.${FLOAT_STATUS_CLASS}`);
+      const legacyPreviewBox = await win.querySelector(`.${FLOAT_LEGACY_PREVIEW_CLASS}`);
+      if (legacyPreviewBox) {
+        try { await legacyPreviewBox.remove(); } catch (_) {}
+        releaseSafe(legacyPreviewBox);
       }
+      if (!statusBox) {
+        await win.setInnerHTML('');
+        statusBox = await root.createElement('div');
+        await statusBox.addClass(FLOAT_STATUS_CLASS);
+        await Promise.all([
+          statusBox.setStyle('display', 'flex'),
+          statusBox.setStyle('flexDirection', 'column'),
+          statusBox.setStyle('gap', '8px'),
+        ]);
+        await win.appendChild(statusBox);
+        created = true;
+      }
+      if (floatingWindow && floatingWindow !== win) releaseSafe(floatingWindow);
+      if (floatingStatusBox && floatingStatusBox !== statusBox) releaseSafe(floatingStatusBox);
       floatingWindow = win;
+      floatingStatusBox = statusBox;
+      lastFloatingLayoutKey = layoutKey;
       floatingDomAttempted = true;
-      return { floating: win, created };
+      return { floating: win, statusBox, created };
     } finally {
       releaseSafe(body);
       releaseSafe(stack);
@@ -2242,14 +2881,17 @@
       try {
         ensured = await ensureFloatingWindow(root);
       } catch (firstError) {
+        lastFloatingLayoutKey = '';
         root = await getMainDocument({ allowPromptBehindDashboard, forceFresh: true });
         if (!root) throw firstError;
         ensured = await ensureFloatingWindow(root);
       }
-      const { floating, created } = ensured;
-      let html = '';
+      const { statusBox, created } = ensured;
+      let statusHtml = '';
+      let structKey = '';
       if (visible.length > 0) {
-        html = visible.slice(0, 4).map((session) => {
+        const sliced = visible.slice(0, 4);
+        statusHtml = sliced.map((session) => {
           const progress = session?.progress || {};
           const timing = sessionTimings.get(session.session_id);
           const finished = !activeIds.has(session.session_id);
@@ -2259,48 +2901,64 @@
           const phaseLower = String(progress.phase || '').toLowerCase();
           const phase = phaseLower === 'call1' ? 'OUTFIT'
             : phaseLower === 'call1_backtranslate' ? 'OUTFIT-BACKTRANSLATE'
+            : phaseLower === 'simple_cut' ? 'SIMPLE'
             : phaseLower === 'cancelling' ? '취소 중'
             : (phaseLower === 'cancelled' || phaseLower === 'canceled') ? '취소됨'
             : String(progress.phase || session?.status || 'processing');
           const percent = Math.max(0, Math.min(100, safeNumber(progress.value)));
           const done = Math.max(0, Math.trunc(safeNumber(progress.done)));
           const total = Math.max(0, Math.trunc(safeNumber(progress.total)));
+          const previewCount = Array.isArray(session?.preview_slots) ? session.preview_slots.length : 0;
+          const generatedCount = session?.simple_mode ? Math.max(done, previewCount) : done;
+          const countText = session?.simple_mode
+            ? (finished
+              ? (total > 0 && generatedCount < total ? `${generatedCount}/${total}장` : `총 ${generatedCount}장`)
+              : (total > 0 ? `생성 ${generatedCount}/${total}장` : (generatedCount > 0 ? `생성 ${generatedCount}장` : '')))
+            : (total > 0 ? `${done}/${total}` : '');
           return `<div style="min-width:230px;max-width:min(310px,calc(100vw - 24px));background:rgb(23 28 39 / 94%);color:#eaf0ff;border:1px solid #39445b;border-left:4px solid ${accent};border-radius:9px;padding:10px 12px;box-shadow:0 10px 28px rgb(0 0 0 / 35%);font:12px/1.45 Inter,system-ui,sans-serif">
             <div style="display:flex;justify-content:space-between;gap:10px"><strong>LightBoard 삽화</strong><span style="color:#9eabc5">${escapeHtml(phase)}</span></div>
             <div style="margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(progress.label || '서버 처리 중')}</div>
             ${!finished && Array.isArray(session.active_llm_nodes) ? session.active_llm_nodes.map((node) => `<div style="margin-top:4px;color:#c8d3ef;overflow-wrap:anywhere">${escapeHtml(node.label || 'LLM')} · ${Number.isFinite(node.tps) ? `${node.tps.toFixed(1)} t/s` : '속도 측정 대기'}</div>`).join('') : ''}
             <div style="height:5px;background:#293043;border-radius:99px;overflow:hidden;margin-top:8px"><i style="display:block;width:${percent}%;height:100%;background:linear-gradient(90deg,#5e8cff,#55d6be)"></i></div>
-            <div style="display:flex;justify-content:space-between;color:#9eabc5;margin-top:5px"><span>${percent.toFixed(1)}%</span><span>${total > 0 ? `${done}/${total}` : ''}</span></div>
+            <div style="display:flex;justify-content:space-between;color:#9eabc5;margin-top:5px"><span>${percent.toFixed(1)}%</span><span>${escapeHtml(countText)}</span></div>
             <div style="margin-top:6px;color:#c8d3ef">${finished ? '전체 소요' : '전체 경과'} ${escapeHtml(timing?.text || '확인 중')}${timing?.observed ? ' · 감지 기준' : ''}</div>
           </div>`;
         }).join('');
-        const nextFloatingSignature = visible.map((session) => `${session?.session_id}:${session?.progress?.phase}:${session?.progress?.value}`).join('|');
+        structKey = sliced.map((session) => {
+          const previewCount = Array.isArray(session?.preview_slots) ? session.preview_slots.length : 0;
+          return `${session?.session_id}:${session?.status}:${session?.progress?.phase}:${session?.progress?.label}:${session?.progress?.done}:${session?.progress?.total}:${previewCount}:${Math.round(safeNumber(session?.progress?.value))}`;
+        }).join('|');
+
+        const nextFloatingSignature = visible.map((session) => {
+          const previewCount = Array.isArray(session?.preview_slots) ? session.preview_slots.length : 0;
+          return `${session?.session_id}:${session?.progress?.phase}:${session?.progress?.value}:${session?.progress?.done || 0}:${previewCount}`;
+        }).join('|');
         if (nextFloatingSignature !== floatingSignature) {
           floatingSignature = nextFloatingSignature;
           console.log(LOG, 'floating.shown', JSON.stringify({ count: active.length, zIndex: settings.floatingZIndex }));
         }
       } else {
-        html = `<div style="min-width:230px;max-width:min(310px,calc(100vw - 24px));background:rgb(23 28 39 / 94%);color:#eaf0ff;border:1px solid #39445b;border-left:4px solid #9eabc5;border-radius:9px;padding:10px 12px;box-shadow:0 10px 28px rgb(0 0 0 / 35%);font:12px/1.45 Inter,system-ui,sans-serif">
+        statusHtml = `<div style="min-width:230px;max-width:min(310px,calc(100vw - 24px));background:rgb(23 28 39 / 94%);color:#eaf0ff;border:1px solid #39445b;border-left:4px solid #9eabc5;border-radius:9px;padding:10px 12px;box-shadow:0 10px 28px rgb(0 0 0 / 35%);font:12px/1.45 Inter,system-ui,sans-serif">
           <div style="display:flex;justify-content:space-between;gap:10px"><strong>LightBoard 삽화</strong><span style="color:#9eabc5">대기</span></div>
           <div style="margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">위치 확인용 미리보기 (활성 작업 없음)</div>
           <div style="height:5px;background:#293043;border-radius:99px;overflow:hidden;margin-top:8px"></div>
           <div style="display:flex;justify-content:space-between;color:#9eabc5;margin-top:5px"><span>항상 보이기</span><span>z ${settings.floatingZIndex}</span></div>
         </div>`;
+        structKey = `idle:${settings.floatingZIndex}`;
         floatingSignature = '';
       }
-      const nextRenderKey = `${settings.floatingOffsetX}:${settings.floatingOffsetY}:${settings.floatingZIndex}:${html}`;
-      if (created || nextRenderKey !== lastFloatingRenderKey) {
-        await floating.setInnerHTML(html);
-        lastFloatingRenderKey = nextRenderKey;
+
+      const streamingThrottle = simpleStrongWatchActive
+        && !dashboardOpen
+        && !created
+        && structKey === lastFloatingStructKey
+        && (now - lastFloatingStatusPaintedAt) < STREAMING_FLOATING_TICK_MS;
+      if ((created || statusHtml !== lastFloatingStatusKey) && !streamingThrottle) {
+        await statusBox.setInnerHTML(statusHtml);
+        lastFloatingStatusKey = statusHtml;
+        lastFloatingStructKey = structKey;
+        lastFloatingStatusPaintedAt = now;
       }
-      await Promise.all([
-        floating.setStyle('display', 'flex'),
-        floating.setStyle('flexDirection', 'column'),
-        floating.setStyle('gap', '8px'),
-        floating.setStyle('visibility', 'visible'),
-        floating.setStyle('opacity', '1'),
-        floating.setStyle('pointerEvents', 'auto'),
-      ]);
       if (completed.length > 0) {
         const nextExpiry = Math.min(...completed.map((session) => sessionTimings.get(session.session_id).showUntil));
         // This timer only updates the DOM; completion never adds a server poll.
@@ -2314,11 +2972,11 @@
       floatingDomError = '';
       if (hadDomError && dashboardOpen) renderDashboard();
     } catch (error) {
-      if (floatingWindow) {
-        releaseSafe(floatingWindow);
-        floatingWindow = null;
-      }
-      lastFloatingRenderKey = '';
+      if (floatingStatusBox) { releaseSafe(floatingStatusBox); floatingStatusBox = null; }
+      if (floatingWindow) { releaseSafe(floatingWindow); floatingWindow = null; }
+      lastFloatingLayoutKey = '';
+      lastFloatingStatusKey = '';
+      lastFloatingStructKey = '';
       const message = errorText(error);
       const changed = floatingDomError !== message;
       floatingDomError = message;
@@ -2373,6 +3031,277 @@
     } else if (debugEnabled) {
       console.debug(LOG, 'status.unchanged');
     }
+  };
+
+  const parseModuleVersionFromLoreEntry = (entry) => {
+    if (!entry || typeof entry !== 'object') return null;
+    const idText = String(entry.id || '').trim();
+    const idMatch = /^lb-xnai-module-v(\d+)$/i.exec(idText);
+    if (idMatch) {
+      return { version: Number(idMatch[1]), legacyBuild: false };
+    }
+    const commentText = String(entry.comment || '').trim();
+    const commentMatch = /SOYA\s+Simple\s+Cut\s+Guide\s*\[soya-v(\d+)\]/i.exec(commentText);
+    if (commentMatch) {
+      return { version: Number(commentMatch[1]), legacyBuild: false };
+    }
+    if (commentText === 'SOYA Simple Cut Guide'
+        || String(entry.content || '').includes('⟪soya_simple_lore_start⟫')) {
+      return { version: 75, legacyBuild: true };
+    }
+    return null;
+  };
+
+  const readModuleOperationMode = async () => {
+    if (typeof Risuai?.parseRisuChat !== 'function') return '';
+    try {
+      const primary = String(await Risuai.parseRisuChat(
+        '{{getglobalvar::toggle_lb-xnai.illustration.mode}}',
+        { runVar: false, processRegex: false },
+      ) || '').trim();
+      if (primary === '0') return 'manual';
+      if (primary === '1') return 'auto';
+      if (primary === '2') return 'off';
+      const legacy = String(await Risuai.parseRisuChat(
+        '{{getglobalvar::toggle_lb-xnai.enabled}}',
+        { runVar: false, processRegex: false },
+      ) || '').trim();
+      if (legacy === '1') return 'auto';
+      if (legacy === '2') return 'manual';
+      if (legacy === '0') return 'off';
+    } catch (_) {}
+    return '';
+  };
+
+  const inspectActiveModuleVersion = async () => {
+    if (moduleVersionCheck.checking) return;
+    moduleVersionCheck = { ...moduleVersionCheck, checking: true, error: '' };
+    renderDashboard(true);
+    try {
+      let currentChar = null;
+      if (typeof Risuai?.getCharacter === 'function') {
+        try { currentChar = await Risuai.getCharacter(); } catch (_) { currentChar = null; }
+      }
+      if (!currentChar || typeof currentChar !== 'object') {
+        moduleVersionCheck = {
+          checking: false,
+          checkedAt: Date.now(),
+          status: 'no_character',
+          detectedVersion: null,
+          detectedVersions: [],
+          legacyBuild: false,
+          operationMode: '',
+          error: '',
+        };
+        renderDashboard(true);
+        return;
+      }
+
+      const operationMode = await readModuleOperationMode();
+      if (typeof Risuai?.getCurrentLorebookEntries !== 'function') {
+        moduleVersionCheck = {
+          checking: false,
+          checkedAt: Date.now(),
+          status: 'unsupported',
+          detectedVersion: null,
+          detectedVersions: [],
+          legacyBuild: false,
+          operationMode,
+          error: '',
+        };
+        renderDashboard(true);
+        return;
+      }
+
+      const entries = await Risuai.getCurrentLorebookEntries();
+      const hits = [];
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        const parsed = parseModuleVersionFromLoreEntry(entry);
+        if (parsed) hits.push(parsed);
+      }
+
+      if (hits.length > 1) {
+        const versions = hits.map((h) => h.version).sort((a, b) => b - a);
+        moduleVersionCheck = {
+          checking: false,
+          checkedAt: Date.now(),
+          status: 'duplicate',
+          detectedVersion: versions[0],
+          detectedVersions: versions,
+          legacyBuild: hits.some((h) => h.legacyBuild),
+          operationMode,
+          error: '',
+        };
+        renderDashboard(true);
+        return;
+      }
+
+      if (hits.length === 1) {
+        const hit = hits[0];
+        const status = hit.legacyBuild || hit.version < REQUIRED_MODULE_VERSION
+          ? 'outdated'
+          : 'match';
+        moduleVersionCheck = {
+          checking: false,
+          checkedAt: Date.now(),
+          status,
+          detectedVersion: hit.version,
+          detectedVersions: [hit.version],
+          legacyBuild: hit.legacyBuild,
+          operationMode,
+          error: '',
+        };
+        renderDashboard(true);
+        return;
+      }
+
+      // No v75+ module lorebook active; check whether a legacy (<=v74) module footprint exists.
+      let hasLegacyState = Boolean(operationMode);
+      if (!hasLegacyState && Array.isArray(currentChar.chats)) {
+        const activePage = Number.isInteger(currentChar.chatPage) ? currentChar.chatPage : 0;
+        const activeChat = currentChar.chats[activePage];
+        const scriptState = activeChat && typeof activeChat.scriptstate === 'object'
+          ? activeChat.scriptstate
+          : null;
+        if (scriptState) {
+          hasLegacyState = Object.keys(scriptState).some((key) => (
+            key.includes('lb-xnai-v42-stack') || key.includes('lb_xnai')
+          ));
+        }
+      }
+      moduleVersionCheck = {
+        checking: false,
+        checkedAt: Date.now(),
+        status: hasLegacyState ? 'outdated' : 'missing',
+        detectedVersion: null,
+        detectedVersions: [],
+        legacyBuild: false,
+        operationMode,
+        error: '',
+      };
+    } catch (error) {
+      moduleVersionCheck = {
+        checking: false,
+        checkedAt: Date.now(),
+        status: 'error',
+        detectedVersion: null,
+        detectedVersions: [],
+        legacyBuild: false,
+        operationMode: '',
+        error: errorText(error),
+      };
+    }
+    renderDashboard(true);
+  };
+
+  const renderModuleVersionSection = () => {
+    const check = moduleVersionCheck;
+    const status = check.checking ? 'checking' : check.status;
+    let tone = '';
+    let badgeText = '확인 전';
+    if (status === 'checking') {
+      tone = 'working';
+      badgeText = '확인 중...';
+    } else if (status === 'match') {
+      tone = 'ok';
+      badgeText = '버전 일치';
+    } else if (status === 'duplicate') {
+      tone = 'warn';
+      badgeText = '모듈 중복 활성';
+    } else if (status === 'outdated') {
+      tone = 'error';
+      badgeText = check.legacyBuild ? '재임포트 필요' : '업데이트 필요';
+    } else if (status === 'missing') {
+      tone = 'error';
+      badgeText = '모듈 미감지';
+    } else if (status === 'no_character') {
+      tone = '';
+      badgeText = '캐릭터 미선택';
+    } else if (status === 'unsupported') {
+      tone = 'warn';
+      badgeText = '확인 불가';
+    } else if (status === 'error') {
+      tone = 'error';
+      badgeText = '확인 오류';
+    }
+
+    const opModeLabel = check.operationMode === 'auto'
+      ? '자동'
+      : check.operationMode === 'manual'
+        ? '수동'
+        : check.operationMode === 'off'
+          ? '끄기'
+          : '';
+    const simpleModeLabel = simpleRosterState.enabled
+      ? (simpleRosterState.mode === 'manga_simple' ? '일반 만화(심플)' : '일반 삽화(심플)')
+      : '';
+
+    const metaParts = [];
+    if (opModeLabel) metaParts.push(`삽화 작동 모드: ${opModeLabel}`);
+    if (simpleModeLabel) metaParts.push(`서버 심플 모드: ${simpleModeLabel}`);
+    const metaText = metaParts.join(' · ');
+
+    let detectedHtml = '<span class="compare-value muted">대시보드를 열면 자동으로 확인합니다.</span>';
+    if (status === 'checking') {
+      detectedHtml = '<span class="compare-value">활성 SOYA 삽화 모듈을 확인하는 중입니다...</span>';
+    } else if (status === 'match') {
+      const label = `soya-v${check.detectedVersion}`;
+      detectedHtml = `<code class="compare-value">${escapeHtml(label)}</code>${metaText ? `<span class="compare-meta">${escapeHtml(metaText)}</span>` : ''}`;
+    } else if (status === 'duplicate') {
+      const labels = check.detectedVersions.map((v) => `soya-v${v}`).join(', ');
+      detectedHtml = `<code class="compare-value">${escapeHtml(labels)}</code><span class="compare-meta">${check.detectedVersions.length}개 SOYA 모듈이 동시에 활성화되어 있습니다.</span>`;
+    } else if (status === 'outdated') {
+      if (check.legacyBuild && check.detectedVersion !== null) {
+        detectedHtml = `<code class="compare-value">soya-v${check.detectedVersion} (이전 빌드)</code><span class="compare-meta">최신 ${escapeHtml(REQUIRED_MODULE_LABEL)} 파일로 재임포트가 필요합니다.</span>`;
+      } else if (check.detectedVersion !== null) {
+        detectedHtml = `<code class="compare-value">soya-v${check.detectedVersion}</code><span class="compare-meta">${escapeHtml(REQUIRED_MODULE_LABEL)} 이상이 필요합니다.</span>`;
+      } else {
+        detectedHtml = `<span class="compare-value">구버전(v74 이하) 또는 v75 미활성</span>${metaText ? `<span class="compare-meta">${escapeHtml(metaText)}</span>` : ''}`;
+      }
+    } else if (status === 'missing') {
+      detectedHtml = '<span class="compare-value">활성화된 SOYA 삽화 모듈 없음</span>';
+    } else if (status === 'no_character') {
+      detectedHtml = '<span class="compare-value muted">캐릭터 채팅 화면에서 확인하세요</span>';
+    } else if (status === 'unsupported') {
+      detectedHtml = '<span class="compare-value">현재 Risu 환경에서 모듈 로어북 조회 API를 지원하지 않습니다.</span>';
+    } else if (status === 'error') {
+      detectedHtml = `<span class="compare-value">조회 오류: ${escapeHtml(check.error || '알 수 없는 오류')}</span>`;
+    }
+
+    let noteText = `현재 플러그인(v${PLUGIN_VERSION})은 ${REQUIRED_MODULE_LABEL} 이상 모듈과 함께 동작하도록 맞춰져 있습니다.`;
+    if (status === 'match') {
+      noteText = `활성화된 SOYA 삽화 모듈(soya-v${check.detectedVersion})이 플러그인(v${PLUGIN_VERSION}) 요구 버전(${REQUIRED_MODULE_LABEL} 이상)과 일치합니다.`;
+    } else if (status === 'duplicate') {
+      noteText = `SOYA 삽화 모듈이 여러 버전 동시에 켜져 있으면 중복 실행이나 충돌이 발생할 수 있습니다. Risu 설정 → 모듈에서 구버전을 끄고 ${REQUIRED_MODULE_LABEL} 1개만 활성화하세요.`;
+    } else if (status === 'outdated') {
+      noteText = check.legacyBuild
+        ? `이전 ${REQUIRED_MODULE_LABEL} 빌드가 활성화되어 있습니다. Risu 설정 → 모듈에서 기존 모듈을 삭제하거나 끈 뒤 최신 「라이트보드 삽화 ${REQUIRED_MODULE_LABEL}.module.charx」를 다시 가져와 활성화하세요.`
+        : `플러그인(v${PLUGIN_VERSION})이 요구하는 ${REQUIRED_MODULE_LABEL} 모듈이 감지되지 않았습니다. 구버전(v74 이하)을 끄고 「라이트보드 삽화 ${REQUIRED_MODULE_LABEL}.module.charx」를 활성화하세요.`;
+    } else if (status === 'missing') {
+      noteText = `현재 캐릭터 또는 전역에서 SOYA 삽화 모듈(${REQUIRED_MODULE_LABEL})이 활성화되어 있지 않습니다. Risu 설정 → 모듈에서 「라이트보드 삽화 ${REQUIRED_MODULE_LABEL}.module.charx」를 가져와 활성화하세요.`;
+    } else if (status === 'no_character') {
+      noteText = '캐릭터 채팅 화면에 들어간 상태에서 이 화면을 열면 현재 적용된 SOYA 삽화 모듈 버전을 자동으로 점검합니다.';
+    } else if (status === 'unsupported') {
+      noteText = `Risu 설정 → 모듈에서 「라이트보드 삽화 ${REQUIRED_MODULE_LABEL}.module.charx」가 활성화되어 있는지 직접 확인하세요.`;
+    } else if (status === 'error') {
+      noteText = '모듈 버전을 읽는 중 오류가 발생했습니다. 아래 버튼으로 다시 확인하세요.';
+    }
+
+    const showSimpleAutoWarn = status === 'match'
+      && simpleRosterState.enabled
+      && Boolean(check.operationMode)
+      && check.operationMode !== 'auto';
+
+    return `<section class="card compare ${tone}">
+      <div class="card-head"><h2 class="card-title">SOYA 삽화 모듈 버전 확인</h2><span class="status-badge ${tone}">${escapeHtml(badgeText)}</span></div>
+      <div class="compare-grid">
+        <div class="compare-item"><span class="compare-label">플러그인 요구 모듈</span><code class="compare-value">${escapeHtml(REQUIRED_MODULE_LABEL)} 이상</code><span class="compare-meta">플러그인 v${escapeHtml(PLUGIN_VERSION)} 기준</span></div>
+        <div class="compare-item"><span class="compare-label">감지된 활성 모듈</span>${detectedHtml}</div>
+      </div>
+      <div class="btn-row"><button id="lb-v42-check-module-version" class="btn-secondary" ${check.checking ? 'disabled' : ''}>${check.checking ? '확인 중...' : '모듈 버전 다시 확인'}</button></div>
+      <p class="compare-note">${escapeHtml(noteText)}</p>
+      ${showSimpleAutoWarn ? `<div class="alert warn"><strong>심플 모드 자동 작동 안내</strong><span>서버 출력 모드가 「${escapeHtml(simpleModeLabel)}」이지만 모듈의 「삽화 작동 모드」가 「${escapeHtml(opModeLabel)}」입니다. 실시간 심플 생성을 쓰려면 모듈 설정에서 「자동」으로 변경하세요.</span></div>` : ''}
+    </section>`;
   };
 
   const renderImageEndpointSection = (configured) => {
@@ -2513,7 +3442,10 @@
     const activeCount = activeSessions().length;
     const mainAlert = Boolean(state.error)
       || imageEndpointCheck.status === 'mismatch'
-      || imageEndpointCheck.status === 'wrong_provider';
+      || imageEndpointCheck.status === 'wrong_provider'
+      || moduleVersionCheck.status === 'outdated'
+      || moduleVersionCheck.status === 'missing'
+      || moduleVersionCheck.status === 'duplicate';
     const watchBadgeText = watchSawActive ? '활성 추적 중' : armed ? '세션 대기 중' : '자동 감시';
     const watchBadgeTone = watchSawActive ? 'ok' : armed ? 'working' : '';
     const runLlmSupported = hasRunLlmApi();
@@ -2579,6 +3511,7 @@
       );
       const phase = phaseLower === 'call1' ? 'OUTFIT'
         : phaseLower === 'call1_backtranslate' ? 'OUTFIT-BACKTRANSLATE'
+        : phaseLower === 'simple_cut' ? 'SIMPLE'
         : isCancelling ? '취소 중'
         : isCancelled ? '취소됨'
         : String(progress.phase || session?.status || 'building');
@@ -2746,7 +3679,7 @@
           <div class="topbar-inner">
             <div class="title-group">
               <div class="title-row">
-                <h1>soya comfy manager v76</h1>
+                <h1>soya comfy manager v81</h1>
                 <span class="status-badge ${connectionTone}"><span class="dot"></span>${escapeHtml(connectionLabel)}</span>
               </div>
               <div class="sub">삽화 서버 연결 · 주소 비교 · 진행 상태 · LLM 중계</div>
@@ -2788,6 +3721,7 @@
               </div>
               ${botState.error ? `<div class="alert warn"><span>${escapeHtml(botState.error)}</span></div>` : ''}
             </section>
+            ${renderModuleVersionSection()}
             ${renderImageEndpointSection(configured)}
           </div>` : ''}
           ${activeDashboardTab === 'history' ? `<div id="lb-v42-panel-history" class="tab-panel" role="tabpanel" aria-labelledby="lb-v42-tab-history">
@@ -3077,7 +4011,7 @@
         await saveSettings();
         try {
           const result = await persistEndpointForCurrentCharacter(endpoint);
-          lastSynchronizedCharacterId = result.characterId;
+          await recordSynchronizedCharacter(result.characterId);
           if (result.changed || debugEnabled) {
             console.log(LOG, 'character_endpoint.synced', JSON.stringify({
               source: 'dashboard-save',
@@ -3103,10 +4037,15 @@
         renderDashboard(true);
       }
     });
+    document.getElementById('lb-v42-check-module-version')?.addEventListener('click', () => {
+      void inspectActiveModuleVersion();
+    });
     document.getElementById('lb-v42-refresh')?.addEventListener('click', async () => {
       watchEnabled = true;
+      void inspectActiveModuleVersion();
       if (fetchLogPermissionGranted) await checkImageEndpoint();
       await poll();
+      if (state.health?.simple_live === true) void syncSimpleRoster('refresh');
       if (!botState.bots.length) await loadBotSelection();
     });
     document.getElementById('lb-v42-arm')?.addEventListener('click', async () => {
@@ -3173,10 +4112,12 @@
       const health = await getCompatibleHealth();
       const [sessionData, botPayload] = await Promise.all([
         fetchJson('/api/illustration_context/bridge/sessions?limit=20'),
-        fetchJson('/api/illustration_context/bridge/bots').catch((e) => {
-          console.warn(LOG, 'poll.bot_selection.fetch_failed', errorText(e));
-          return null;
-        }),
+        dashboardOpen
+          ? fetchJson('/api/illustration_context/bridge/bots').catch((e) => {
+            console.warn(LOG, 'poll.bot_selection.fetch_failed', errorText(e));
+            return null;
+          })
+          : Promise.resolve(null),
       ]);
       // 봇 선택 동기화 — 사용자가 드롭다운을 편집 중이거나 저장 중일 때는 덮어쓰지 않는다.
       // (프론트 삽화 백업 탭이나 다른 곳에서 활성봇을 바꾼 경우 폴링 주기 내 반영)
@@ -3199,6 +4140,10 @@
       const sessions = await Promise.all(sessionData.sessions.map(enrichSessionSafely));
       consecutivePollFailures = 0;
       state = { online: true, error: '', checkedAt: Date.now(), health, sessions };
+      if (health?.simple_live === true
+          && (!lastSyncedSimpleRosterKey || (state.checkedAt - lastSimpleRosterPollAt) >= SIMPLE_ROSTER_POLL_INTERVAL_MS)) {
+        void syncSimpleRoster('poll');
+      }
       const now = state.checkedAt;
       const activeIds = new Set(activeSessions().map((session) => session.session_id));
       for (const session of sessions) {
@@ -3261,6 +4206,7 @@
             } else {
               preSignalActiveIds.clear();
             }
+            void syncSimpleRoster('session-finished');
           }
         }
       }
@@ -3307,7 +4253,7 @@
     if (settings.configured && baseEndpoint) {
       try {
         const result = await persistEndpointForCurrentCharacter(baseEndpoint);
-        lastSynchronizedCharacterId = result.characterId;
+        await recordSynchronizedCharacter(result.characterId);
         if (result.changed || debugEnabled) {
           console.log(LOG, 'character_endpoint.synced', JSON.stringify({
             source: 'dashboard-open',
@@ -3324,6 +4270,7 @@
       }
     }
     renderDashboard(true);
+    void inspectActiveModuleVersion();
     if (fetchLogPermissionGranted) {
       await checkImageEndpoint();
     }
@@ -3333,6 +4280,7 @@
         void initIllustrationActionSignalBridge();
       }
       await poll();
+      if (state.health?.simple_live === true) void syncSimpleRoster('dashboard-open');
       if (!botState.bots.length) await loadBotSelection();
     }
   };
@@ -3353,6 +4301,12 @@
     if (typeof Risuai.addRisuScriptHandler === 'function') {
       await Risuai.addRisuScriptHandler('input', generationInputHandler);
       generationInputHookRegistered = true;
+      try {
+        await Risuai.addRisuScriptHandler('process', generationProcessHandler);
+        generationProcessHookRegistered = true;
+      } catch (error) {
+        console.warn(LOG, 'generation.process_hook_unavailable', errorText(error));
+      }
       await Risuai.addRisuScriptHandler('output', generationOutputHandler);
       generationHookRegistered = true;
     } else {
@@ -3364,6 +4318,7 @@
       initial_health_request: false,
       polling: 'idle=off; generation-signal=discovery; active=fast',
       generation_input_endpoint_sync: generationInputHookRegistered,
+      generation_process_hook: generationProcessHookRegistered,
       generation_output_hook: generationHookRegistered,
       character_endpoint_sync: 'event-driven; polling=off',
       endpoint_variable_priority: [ENDPOINT_VARIABLE_V2, ENDPOINT_VARIABLE_LEGACY],
@@ -3405,6 +4360,9 @@
     })();
     await Risuai.onUnload(async () => {
       watchEnabled = false;
+      simpleTurnBurstAt = 0;
+      simpleTurnPreparePromise = null;
+      stopSimpleStrongStreamWatcher();
       stopTimer();
       stopLlmRelay();
       if (characterSyncTimer !== null) clearTimeout(characterSyncTimer);
@@ -3461,6 +4419,9 @@
       illustrationScrollEndListenerId = '';
       if (generationHookRegistered && typeof Risuai.removeRisuScriptHandler === 'function') {
         try { await Risuai.removeRisuScriptHandler('output', generationOutputHandler); } catch (_) {}
+      }
+      if (generationProcessHookRegistered && typeof Risuai.removeRisuScriptHandler === 'function') {
+        try { await Risuai.removeRisuScriptHandler('process', generationProcessHandler); } catch (_) {}
       }
       if (generationInputHookRegistered && typeof Risuai.removeRisuScriptHandler === 'function') {
         try { await Risuai.removeRisuScriptHandler('input', generationInputHandler); } catch (_) {}
