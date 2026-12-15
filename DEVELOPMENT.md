@@ -1,5 +1,34 @@
 # 개발 규칙과 주의점
 
+### v85 / soya-v80 컷 마커 파싱 보강 (사고 블록·미닫힘 오프너·변형 괄호)
+
+LLM이 `<Thoughts>` 등 사고 블록의 개요에 `` `«soya_cut»` ``처럼 닫히지 않은 여는 토큰을 언급하면, `soya-v79`의 단순 `findSimpleCutSpan`이 사고 블록 내부의 `«soya_cut»`부터 본문 첫 실제 컷의 `«/soya_cut»`까지를 하나의 구간으로 묶어 `editDisplay`·`stripContext`·`editRequest`·`filterDisplayContextMapped`에서 `</Thoughts>`와 응답 헤더·초반 문단을 삭제하고 잔여 `-->`를 남겼으며, `extractSimpleCutsForOutput`에서는 `insideThinking(blockStart)` 분기로 첫 컷 전체가 누락되어 실시간 `simple-cut`과 `cut0_signature`가 어긋났습니다.
+
+`soya-v80`(`node module/build_v80_soya_cut_resilience.cjs <fresh-source-folder>`)과 플러그인 `v85`는 다음을 공통 규칙으로 적용합니다.
+
+1. **정확한 사고 블록 범위 탐색(`findThinkingRanges` / `SIMPLE_THINK_BLOCK_RE`)**: `thoughts`, `thought`, `think`, `thinking`, `reasoning`, `scratchpad`를 여는 태그와 같은 이름의 닫는 태그 쌍으로만 매칭하고, `findSimpleCutSpan`·`stripSimpleCutMarkers`·`filterDisplayContextMapped`·`extractSimpleCutsForOutput`가 사고 블록 내부 오프너와 경계를 넘는 구간을 건너뜁니다.
+2. **인라인 언급·중첩 오프너·주석 경계 차단**: `` `«soya_cut»` `` 인라인 백틱 언급을 무시하고, `«/soya_cut»`보다 다음 `«soya_cut»`이 먼저 나오거나 HTML 주석이 `-->`로 먼저 닫히면 본문을 가로질러 매칭하지 않습니다. `<!-- «soya_cut» ... -->`처럼 닫는 태그만 빠진 주석 컷과 빈 줄/다음 컷으로 명확히 끝난 미닫힘 베어 컷은 필드가 확인될 때만 복구하고, 스트리밍 미완성 꼬리 숨김도 실제 컷 형태가 이어질 때만 작동합니다.
+3. **`SOYA 컷 보정 1~5` 및 실시간 스캐너 동기화**: `<< >>`, `《 》`, `〈 〉`, `⟨ ⟩`, `⟪ ⟫`, `&laquo;`/`&raquo;`를 정규화하고, 필드 보정 후방탐색이 `«soya_cut»`·`-->`·닫는 사고 태그를 넘지 못하게 막으며 값 내부 `[C]` 등 대괄호를 보존합니다. Lua 패턴에는 멀티바이트 UTF-8 문자를 `[...]` 클래스에 넣지 않습니다. 플러그인 `v85`의 `extractClosedSimpleCuts`도 동일한 변형 정규화와 스캐너 규칙을 사용합니다.
+
+### v84 / soya-v79 Yumi Translator 실시간 호환
+
+`Yumi Translator v1.7.0`은 `Yumi Provider Manager`의 `postHook`으로 메인 LLM 출력을 가로채 번역한 뒤 RisuAI로 전달합니다. 비분할 일괄 번역(`splitOutputTranslation: false`)에서는 번역 완료 전까지 RisuAI에 텍스트가 전달되지 않으며, `Provider Manager`의 `//@allowed-ipc`는 PocketRisu에서 정확한 문자열 일치(`.includes`)로 검사하므로 외부 플러그인이 PM 스트림을 직접 구독할 수 없습니다. 따라서 `Yumi Translator` 환경에서 실시간 삽화 생성(스트리밍 중 선행 요청)을 사용하려면 `Yumi Translator`의 **분할 출력 번역(`splitOutputTranslation: true`)**과 기본 **HTML 주석 보호(`builtins.htmlComment: true`)**가 켜져 있어야 합니다.
+
+`soya-v79`(`node module/build_v79_yumi_compat.cjs <fresh-source-folder>`)와 플러그인 `v84`는 다음 4가지 충돌 지점을 호환 토글(모듈 `lb-xnai.compat.yumiTranslator` 또는 플러그인 `설정` 탭 `yumiTranslatorCompat`, 기본값 꺼짐)로 해결합니다.
+
+1. **`editRequest` → `beforeRequest` 가이드 삭제 방지**: PocketRisu는 Lua `editRequest`를 플러그인 `beforeRequest` 치환기보다 먼저 실행합니다. `Yumi Translator`의 기본 `preserveUserExternalData: false`는 `<!-- yumi-tr:v1:...:end -->` 뒤에 덧붙은 텍스트를 버리므로, 호환 모드 또는 `yumi-tr:` 마커 감지 시 가이드를 별도 후행 `{ role = 'system' }` 메시지로 삽입합니다.
+2. **HTML 주석 래핑 컷 마커 보호**: 호환 모드에서는 `<!-- «soya_cut»\n...\n«/soya_cut» -->` 출력을 지시해 `Yumi Translator` 기본 `htmlComment` 보호 규칙이 컷 마커와 정규 캐릭터명·`moment`를 원문 그대로 통과시키도록 합니다.
+3. **스트림 감시 및 메타데이터 처리**: 플러그인 `v84`의 `startSimpleStrongStreamWatcher`는 `<!-- yumi-tr:v1:... -->`로 감싸진 사용자 입력과 시작 메타데이터 전용 헤더를 구분하고, `extractClosedSimpleCuts`·Lua `findSimpleCutSpan`·`stripSimpleCutMarkers`·`stripContext`는 HTML 주석 래핑 컷과 `yumi-tr` 주석을 안전하게 처리합니다.
+4. **`syncBaseline` 일치 유지**: `yumi-tr:v1:` 메시지에서는 `extractSimpleCutsForOutput`이 원본 컷 주석을 `[Slot k]` 직전에 유지해 `<lb-xnai>` 삽입 후에도 `Yumi Translator`의 `Ot`/`Bt` 기준선 비교가 일치(불필요한 `autoModelSync` 방지)하도록 하며, `editDisplay`·`editRequest`·`stripContext`·`filterDisplayContextMapped`가 표시·컨텍스트·편집기에서 이를 숨깁니다.
+
+### soya-v78 본문 삽화·에셋 라이브 레이어 엑박 제거
+
+Chromium(Blink)에서는 크기가 지정된 `<img class="lb-xnai-server-live">`가 서버 주소 만료·오프라인·로컬 네트워크 접근(LNA) 차단 등으로 로드에 실패하면 `font-size: 0` / `text-indent: -100000px` / `overflow: hidden`으로 `alt` 텍스트만 숨겨질 뿐 좌상단 16×16 깨진 이미지 아이콘(엑박)과 외곽선이 아래 Risu fallback 위에 그대로 그려집니다.
+
+`soya-v78`은 `soya-v77`(6개 `SOYA 컷 보정` 정규식 포함)에서 `node module/build_v78_live_bg_layer.cjs <fresh-source-folder>`로 빌드하며, `editDisplay`의 `serverLiveBgDisplayInlay`로 KEYVISUAL(`.lb-xnai-server-live-kv-bg`)뿐 아니라 일반 삽화·에셋(`.lb-xnai-server-live-bg`)의 라이브 `<img>`도 `<span ... style="background-image:url(&#34;...&#34;)">` 레이어로 표시 시점 변환합니다. 저장 채팅 마크업은 수정하지 않으므로 기존 채팅에도 즉시 적용됩니다.
+
+`backgroundHTML.md`와 `INLINE_DISPLAY_STYLE` 양쪽에 `.lb-xnai-server-live.lb-xnai-server-live-bg` 규칙(`position: absolute`, `inset: 0`, `width: 100%`, `height: 100%`, `font-size: inherit`로 `em` 단위 `border-radius` 유지, 본문 `background-size: cover`, `:popover-open` 확대보기 `background-size: contain` + `border-radius: .5em`)을 함께 배치해 배경 CSS 지연 시에도 동일하게 동작합니다. Risu `parser.svelte.ts`의 `hideAllImages` 훅은 인라인 `style`의 `background-image:url(...)`을 제거하므로 이미지 숨기기 설정도 유지됩니다.
+
 ### v74 plugin dashboard, image endpoint comparison & module hint
 
 The user has frozen the current release at v74 until they request another version. Keep the module filename, module metadata, and plugin version at v74 during subsequent corrections; retain the previous local v74 artifact as a backup under the active task's scratch directory before rebuilding.

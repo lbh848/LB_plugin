@@ -1,9 +1,10 @@
 //@name lightboard-illust-status-v42
-//@display-name soya comfy manager plugin v82
+//@display-name soya comfy manager plugin v85
 //@api 3.0
-//@version 82
+//@version 85
 //@author soya
 //@update-url https://raw.githubusercontent.com/lbh848/LB_plugin/main/lightboard_illust_status.js
+//@link https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh SOYA 삽화 모듈 다운로드
 //@arg END_POINT string Dashboard endpoint prefill (default: empty)
 //@arg POLL_MS int Active status polling interval in milliseconds (default: 1000)
 //@arg DISCOVERY_POLL_MS int Generation-triggered discovery interval in milliseconds (default: 2000)
@@ -30,21 +31,45 @@
   const FLOAT_STATUS_CLASS = 'lb-illust-v42-floating-status';
   const FLOAT_LEGACY_PREVIEW_CLASS = 'lb-illust-v42-floating-previews';
   const FLOAT_Z_INDEX = 1261;
+  const MODULE_LINK_MODAL_CLASS = 'lb-illust-v42-module-link-modal';
+  const MODULE_LINK_MODAL_Z_INDEX = 1290;
   const SETTINGS_KEY = 'lightboard-illust-v42-settings';
   const ENDPOINT_VARIABLE_V2 = 'lb-xnai-server-endpoint-v2';
   const ENDPOINT_VARIABLE_LEGACY = 'lb-xnai-server-endpoint';
   const SIMPLE_ROSTER_VAR = 'lb-xnai-simple-roster-v1';
   const SIMPLE_CUT_OPEN = '«soya_cut»';
   const SIMPLE_CUT_CLOSE = '«/soya_cut»';
-  const SIMPLE_CUT_BLOCK_RE = /«soya_cut»([\s\S]*?)«\/soya_cut»/gi;
-  const SIMPLE_THINK_BLOCK_RE = /<(?:Thoughts|think|thinking)\b[^>]*>[\s\S]*?<\/(?:Thoughts|think|thinking)>/gi;
-  const SIMPLE_UNCLOSED_THINK_RE = /<(?:Thoughts|think|thinking)\b[^>]*>[\s\S]*$/i;
+  const SIMPLE_CUT_MAX_INNER_CHARS = 4000;
+  const SIMPLE_CUT_LOOSE_HINT_RE = /soya[ \t_-]?cut/i;
+  const SIMPLE_CUT_CLOSE_HINT_RE = /(?:<<|&lt;&lt;|&laquo;|[<＜‹《〈⟨⟪\[«]|&lt;)[ \t]*(?:\/[ \t]*soya[ \t_-]?cut|soya[ \t_-]?cut[ \t]*\/)[ \t]*(?:>>|&gt;&gt;|&raquo;|[>＞›》〉⟩⟫\]»]|&gt;)/i;
+  const SIMPLE_CUT_NORM_OPEN_RE = /(?:<<|&lt;&lt;|&laquo;|[<＜‹《〈⟨⟪\[«]|&lt;)[ \t]*soya[ \t_-]?cut[ \t]*(?:>>|&gt;&gt;|&raquo;|[>＞›》〉⟩⟫\]»]|&gt;)/gi;
+  const SIMPLE_CUT_NORM_CLOSE_RE = /(?:<<|&lt;&lt;|&laquo;|[<＜‹《〈⟨⟪\[«]|&lt;)[ \t]*(?:\/[ \t]*soya[ \t_-]?cut|soya[ \t_-]?cut[ \t]*\/)[ \t]*(?:>>|&gt;&gt;|&raquo;|[>＞›》〉⟩⟫\]»]|&gt;)/gi;
+  const SIMPLE_CUT_NORM_NEXT = '(?:\\r?\\n|-->|$|(?:<<|&lt;&lt;|&laquo;|[<＜‹《〈⟨⟪\\[«]|&lt;)[ \\t]*(?:chars|new_npcs|moment|\\/[ \\t]*soya))';
+  const SIMPLE_CUT_NORM_LB = '(?<=«soya_cut»(?:(?!«\\/soya_cut»|«soya_cut»|-->|<\\/(?:Thoughts|thought|think|thinking|reasoning|scratchpad)\\b)[\\s\\S]){0,1500})';
+  const buildSimpleCutFieldNormRe = (field) => {
+    const closeAny = '(?:>>|&gt;&gt;|&raquo;|[>＞›》〉⟩⟫\\]»]|&gt;)';
+    const closeNoSq = '(?:>>|&gt;&gt;|&raquo;|[>＞›》〉⟩⟫»]|&gt;)';
+    const openNoSq = '(?:<<|&lt;&lt;|&laquo;|[<＜‹《〈⟨⟪«]|&lt;)';
+    const sqBranch = `\\[[ \\t]*${field}[ \\t]*[=:：]${SIMPLE_CUT_NORM_LB}[ \\t]*((?:(?!${closeAny}[ \\t]*${SIMPLE_CUT_NORM_NEXT}|-->)[^\\r\\n])*?)[ \\t]*${closeAny}?(?=[ \\t]*${SIMPLE_CUT_NORM_NEXT})`;
+    const otherBranch = `(?:${openNoSq}|(?<=(?:^|\\n)[ \\t]*))[ \\t]*${field}[ \\t]*[=:：]${SIMPLE_CUT_NORM_LB}[ \\t]*((?:(?!${closeNoSq}[ \\t]*${SIMPLE_CUT_NORM_NEXT}|-->)[^\\r\\n])*?)[ \\t]*${closeNoSq}?(?=[ \\t]*${SIMPLE_CUT_NORM_NEXT})`;
+    return new RegExp(`${sqBranch}|${otherBranch}`, 'gi');
+  };
+  const SIMPLE_CUT_NORM_CHARS_RE = buildSimpleCutFieldNormRe('chars');
+  const SIMPLE_CUT_NORM_NEW_NPCS_RE = buildSimpleCutFieldNormRe('new_npcs');
+  const SIMPLE_CUT_NORM_MOMENT_RE = buildSimpleCutFieldNormRe('moment');
+  const SIMPLE_CUT_NORM_SPLIT_RE = /(«(?:soya_cut|chars=[^»\n]*|new_npcs=[^»\n]*|moment=[^»\n]*)»)[ \t]*(?=«(?:chars=|new_npcs=|moment=|\/soya_cut»))/g;
+  const SIMPLE_CUT_FIELD_HINT_RE = /(?:chars|new_npcs|moment)\s*[=:：]/i;
+  const SIMPLE_CUT_BROKEN_CLOSE_TAIL_RE = /(?:<<|&lt;&lt;|&laquo;|[<＜‹《〈⟨⟪\[«]|&lt;)?\s*\/?\s*soya[ \t_-]?cut\s*(?:>>|&gt;&gt;|&raquo;|[>＞›》〉⟩⟫\]»]|&gt;)?\s*$/i;
+  const YUMI_TR_MARKER_RE = /<!--\s*yumi-tr:v1:[A-Za-z0-9_-]+:(?:start|end)\s*-->/gi;
+  const SIMPLE_THINK_BLOCK_RE = /<(Thoughts|thought|think|thinking|reasoning|scratchpad)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+  const SIMPLE_UNCLOSED_THINK_RE = /<(?:Thoughts|thought|think|thinking|reasoning|scratchpad)\b[^>]*>[\s\S]*$/i;
   const SIMPLE_STRONG_WATCH_MS = 2000;
   const SIMPLE_STRONG_WATCH_FALLBACK_MS = 3500;
   const SIMPLE_STRONG_WATCH_MAX_MS = 30 * 60 * 1000;
   const SIMPLE_STRONG_PRE_STREAM_MAX_MS = 5 * 60 * 1000;
   const SIMPLE_STRONG_IDLE_VERIFY_MS = 20000;
   const SIMPLE_STRONG_IDLE_FALLBACK_STOP_MS = 90000;
+  const SIMPLE_STRONG_IDLE_FALLBACK_STOP_YUMI_MS = 180000;
   const SIMPLE_STRONG_MAX_CONSECUTIVE_ERRORS = 5;
   const SIMPLE_PROCESS_BURST_MS = 3000;
   const SIMPLE_ROSTER_POLL_INTERVAL_MS = 60000;
@@ -171,9 +196,10 @@
   const COMPLETION_CONFIRM_POLLS = 3;
   const COMPLETION_DISPLAY_MS = 8000;
   const CHARACTER_SYNC_DEBOUNCE_MS = 500;
-  const PLUGIN_VERSION = '82';
-  const REQUIRED_MODULE_VERSION = 75;
+  const PLUGIN_VERSION = '85';
+  const REQUIRED_MODULE_VERSION = 80;
   const REQUIRED_MODULE_LABEL = `soya-v${REQUIRED_MODULE_VERSION}`;
+  const MODULE_DOWNLOAD_URL = 'https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh';
   const LLM_RELAY_POLL_WAIT_MS = 25000;
   const LLM_RELAY_POLL_TIMEOUT_MS = 35000;
   const LLM_RELAY_EVENT_TIMEOUT_MS = 12000;
@@ -220,6 +246,13 @@
   let fetchLogPermissionGranted = false;
   let copyFeedback = '';
   let copyFeedbackTimer = null;
+  let moduleLinkCopyFeedback = '';
+  let moduleLinkCopyFeedbackTimer = null;
+  let moduleLinkModalEl = null;
+  let moduleLinkModalRoot = null;
+  let moduleLinkModalClickListenerId = null;
+  let moduleLinkModalKeyListenerId = null;
+  let moduleLinkModalCloseTimer = null;
   const MAX_KNOWN_MODELS = 30;
   let modelCopyFeedbackId = '';
   let modelCopyFeedbackTimer = null;
@@ -253,6 +286,7 @@
     floatingOffsetX: 14,
     floatingOffsetY: 14,
     llmRelayEnabled: false,
+    yumiTranslatorCompat: false,
     knownModels: [],
   };
   let state = {
@@ -287,6 +321,8 @@
   };
   let lastSyncedSimpleRosterKey = '';
   let lastSyncedSimpleRosterEncoded = '';
+  let lastSimpleRosterPayload = null;
+  let moduleYumiCompatEnabled = false;
   let lastSimpleRosterPollAt = 0;
   let simpleLiveSessionId = '';
   let simpleLiveDispatchedCount = 0;
@@ -352,6 +388,7 @@
           floatingOffsetX: Number.isFinite(Number(stored.floatingOffsetX)) ? Number(stored.floatingOffsetX) : 14,
           floatingOffsetY: Number.isFinite(Number(stored.floatingOffsetY)) ? Number(stored.floatingOffsetY) : 14,
           llmRelayEnabled: stored.llmRelayEnabled === true,
+          yumiTranslatorCompat: stored.yumiTranslatorCompat === true,
           knownModels: Array.isArray(stored.knownModels)
             ? [...new Set(stored.knownModels.map((item) => String(item || '').trim()).filter(Boolean))].slice(0, MAX_KNOWN_MODELS)
             : [],
@@ -809,6 +846,184 @@
         endpointInput.focus();
         endpointInput.select();
       }
+    }
+  };
+
+  const copyModuleDownloadUrl = async (customMessage = '') => {
+    const copied = await copyTextToClipboard(MODULE_DOWNLOAD_URL);
+    moduleLinkCopyFeedback = customMessage || (copied ? '링크 복사됨' : '복사 실패');
+    if (moduleLinkCopyFeedbackTimer !== null) clearTimeout(moduleLinkCopyFeedbackTimer);
+    moduleLinkCopyFeedbackTimer = setTimeout(() => {
+      moduleLinkCopyFeedbackTimer = null;
+      moduleLinkCopyFeedback = '';
+      renderDashboard();
+    }, 3000);
+    renderDashboard(true);
+    return copied;
+  };
+
+  const closeModuleDownloadModal = async () => {
+    if (moduleLinkModalCloseTimer !== null) {
+      clearTimeout(moduleLinkModalCloseTimer);
+      moduleLinkModalCloseTimer = null;
+    }
+    const root = moduleLinkModalRoot;
+    const clickId = moduleLinkModalClickListenerId;
+    const keyId = moduleLinkModalKeyListenerId;
+    const modal = moduleLinkModalEl;
+    moduleLinkModalRoot = null;
+    moduleLinkModalClickListenerId = null;
+    moduleLinkModalKeyListenerId = null;
+    moduleLinkModalEl = null;
+    if (root && clickId) {
+      try { await root.removeEventListener('click', clickId, SIGNAL_LISTENER_OPTIONS); } catch (_) {}
+    }
+    if (root && keyId) {
+      try { await root.removeEventListener('keydown', keyId, false); } catch (_) {}
+    }
+    if (modal) {
+      try { await modal.remove(); } catch (_) {}
+      releaseSafe(modal);
+    }
+    const cleanupRoot = root || cachedMainDoc;
+    if (cleanupRoot) {
+      try {
+        const strays = await cleanupRoot.querySelectorAll(`.${MODULE_LINK_MODAL_CLASS}`);
+        try {
+          const count = await strays.length();
+          for (let i = 0; i < count; i += 1) {
+            const el = await strays.at(i);
+            if (el) {
+              try { await el.remove(); } catch (_) {}
+              releaseSafe(el);
+            }
+          }
+        } finally {
+          releaseSafe(strays);
+        }
+      } catch (_) {}
+    }
+  };
+
+  const openModuleDownloadLink = async () => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        const opened = window.open(MODULE_DOWNLOAD_URL, '_blank', 'noopener,noreferrer');
+        if (opened && !opened.closed) return;
+      }
+    } catch (_) {}
+
+    await closeModuleDownloadModal();
+    const root = await getMainDocument({ allowPromptBehindDashboard: true });
+    if (!root) {
+      const copied = await copyModuleDownloadUrl('새 탭 차단됨 · 링크 복사됨');
+      if (!copied) await copyModuleDownloadUrl('권한 필요 · 위 링크 복사');
+      return;
+    }
+    let body = null;
+    let modal = null;
+    try {
+      body = await root.querySelector('body');
+      if (!body) throw new Error('main DOM body unavailable');
+      modal = await root.createElement('div');
+      await modal.addClass(MODULE_LINK_MODAL_CLASS);
+      const modalZIndex = Math.max(MODULE_LINK_MODAL_Z_INDEX, safeNumber(settings.floatingZIndex) + 10);
+      await Promise.all([
+        modal.setStyle('position', 'fixed'),
+        modal.setStyle('inset', '0'),
+        modal.setStyle('zIndex', String(modalZIndex)),
+        modal.setStyle('display', 'flex'),
+        modal.setStyle('alignItems', 'center'),
+        modal.setStyle('justifyContent', 'center'),
+        modal.setStyle('padding', '16px'),
+        modal.setStyle('background', 'rgb(5 8 15 / 72%)'),
+        modal.setStyle('backdropFilter', 'blur(4px)'),
+        modal.setStyle('boxSizing', 'border-box'),
+      ]);
+      const escapedUrl = escapeHtml(MODULE_DOWNLOAD_URL);
+      await modal.setInnerHTML(
+        `<div style="width:min(460px,100%);border:1px solid #2b3854;border-radius:14px;background:#121824;color:#e6edf7;padding:18px;box-shadow:0 16px 40px rgb(0 0 0 / 55%);font:13px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;box-sizing:border-box">`
+        + `<div style="font-size:15px;font-weight:700;color:#f8fafc;margin-bottom:6px">SOYA 삽화 모듈 다운로드 (${escapeHtml(REQUIRED_MODULE_LABEL)})</div>`
+        + `<div style="font-size:12.5px;color:#9eb0cc;margin-bottom:12px">아래 버튼을 누르면 새 탭에서 모듈 다운로드 페이지가 열립니다.</div>`
+        + `<div style="padding:9px 11px;border:1px solid #232f45;border-radius:9px;background:#0c111b;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#cbd5e1;overflow-wrap:anywhere;margin-bottom:14px">${escapedUrl}</div>`
+        + `<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">`
+        + `<a href="${escapedUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;justify-content:center;padding:9px 14px;border-radius:9px;border:1px solid #3b82f6;background:#2563eb;color:#ffffff;font-size:13px;font-weight:600;text-decoration:none;cursor:pointer">새 탭에서 열기 ↗</a>`
+        + `<button type="button" style="padding:9px 14px;border-radius:9px;border:1px solid #33415c;background:#1b2333;color:#e2e8f0;font-size:13px;font-weight:600;cursor:pointer">닫기</button>`
+        + `</div></div>`
+      );
+      await body.appendChild(modal);
+      const sanitizedHtml = String(await modal.getInnerHTML() || '');
+      if (!/\btarget=["']_blank["']/i.test(sanitizedHtml) || !sanitizedHtml.includes(MODULE_DOWNLOAD_URL)) {
+        try { await modal.remove(); } catch (_) {}
+        releaseSafe(modal);
+        modal = null;
+        await copyModuleDownloadUrl('새 탭 미지원 · 링크 복사됨');
+        return;
+      }
+      moduleLinkModalEl = modal;
+      moduleLinkModalRoot = root;
+      modal = null;
+
+      try {
+        const focusLink = await moduleLinkModalEl.querySelector('a');
+        if (focusLink) {
+          try { await focusLink.focus(); } catch (_) {}
+          releaseSafe(focusLink);
+        }
+      } catch (_) {}
+
+      const clickHandler = async (event) => {
+        if (!moduleLinkModalEl) return;
+        if (event?.button !== undefined && event.button !== 0) return;
+        const clientX = Number(event?.clientX);
+        const clientY = Number(event?.clientY);
+        if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+        const currentModal = moduleLinkModalEl;
+        let closeBtn = null;
+        let linkEl = null;
+        try {
+          closeBtn = await currentModal.querySelector('button');
+          if (closeBtn) {
+            const closeRect = await closeBtn.getBoundingClientRect().catch(() => null);
+            if (pointHitsRect(clientX, clientY, closeRect)) {
+              void closeModuleDownloadModal();
+              return;
+            }
+          }
+          linkEl = await currentModal.querySelector('a');
+          if (linkEl) {
+            const linkRect = await linkEl.getBoundingClientRect().catch(() => null);
+            if (pointHitsRect(clientX, clientY, linkRect)) {
+              if (moduleLinkModalCloseTimer !== null) clearTimeout(moduleLinkModalCloseTimer);
+              moduleLinkModalCloseTimer = setTimeout(() => {
+                moduleLinkModalCloseTimer = null;
+                void closeModuleDownloadModal();
+              }, 150);
+            }
+          }
+        } catch (_) {} finally {
+          releaseSafe(closeBtn);
+          releaseSafe(linkEl);
+        }
+      };
+
+      const keyHandler = (event) => {
+        if (event?.key === 'Escape') {
+          void closeModuleDownloadModal();
+        }
+      };
+
+      moduleLinkModalClickListenerId = await root.addEventListener('click', clickHandler, SIGNAL_LISTENER_OPTIONS);
+      moduleLinkModalKeyListenerId = await root.addEventListener('keydown', keyHandler, false);
+    } catch (_) {
+      if (modal) {
+        try { await modal.remove(); } catch (_) {}
+        releaseSafe(modal);
+      }
+      await closeModuleDownloadModal();
+      await copyModuleDownloadUrl('새 탭 열기 실패 · 링크 복사됨');
+    } finally {
+      releaseSafe(body);
     }
   };
 
@@ -1772,6 +1987,20 @@
     }, delay);
   };
 
+  const isYumiCompatActive = () => Boolean(settings.yumiTranslatorCompat || moduleYumiCompatEnabled);
+
+  const readModuleYumiCompatToggle = async () => {
+    if (typeof Risuai?.parseRisuChat !== 'function') return moduleYumiCompatEnabled;
+    try {
+      const raw = String(await Risuai.parseRisuChat(
+        '{{getglobalvar::toggle_lb-xnai.compat.yumiTranslator}}',
+        { runVar: false, processRegex: false },
+      ) || '').trim();
+      moduleYumiCompatEnabled = raw === '1' || raw === 'true';
+    } catch (_) {}
+    return moduleYumiCompatEnabled;
+  };
+
   const encodeSimpleRosterForCbs = (payload) => {
     const flat = {
       enabled: Boolean(payload?.enabled),
@@ -1780,6 +2009,7 @@
       revision: String(payload?.revision || ''),
       mode_slot: String(payload?.mode_slot || ''),
       roster_text: String(payload?.roster_text || ''),
+      yumi_compat: isYumiCompatActive(),
     };
     const rawJson = JSON.stringify(flat);
     const inner = rawJson
@@ -1847,7 +2077,8 @@
     }
     if (health?.simple_live !== true) return false;
     try {
-      const canUseConditional = Boolean(simpleRosterState.revision && lastSyncedSimpleRosterEncoded);
+      await readModuleYumiCompatToggle();
+      const canUseConditional = Boolean(simpleRosterState.revision && lastSimpleRosterPayload);
       const rosterPath = canUseConditional
         ? `/api/illustration_context/bridge/simple-roster?revision=${encodeURIComponent(simpleRosterState.revision)}`
         : '/api/illustration_context/bridge/simple-roster';
@@ -1857,6 +2088,9 @@
       lastSimpleRosterPollAt = Date.now();
       const prevEnabled = simpleRosterState.enabled;
       const prevMode = simpleRosterState.mode;
+      if (payload.unchanged !== true) {
+        lastSimpleRosterPayload = payload;
+      }
       simpleRosterState = {
         enabled: Boolean(payload.enabled),
         mode: String(payload.mode || ''),
@@ -1865,12 +2099,14 @@
       if (dashboardOpen && (prevEnabled !== simpleRosterState.enabled || prevMode !== simpleRosterState.mode)) {
         renderDashboard();
       }
-      const encoded = payload.unchanged === true && lastSyncedSimpleRosterEncoded
-        ? lastSyncedSimpleRosterEncoded
-        : encodeSimpleRosterForCbs(payload);
+      const sourcePayload = payload.unchanged === true && lastSimpleRosterPayload
+        ? lastSimpleRosterPayload
+        : payload;
+      const encoded = encodeSimpleRosterForCbs(sourcePayload);
       lastSyncedSimpleRosterEncoded = encoded;
       const scopePrefix = await currentSimpleRosterScopePrefix();
-      const targetKey = `${scopePrefix}:${revision}`;
+      const yumiCompatFlag = isYumiCompatActive() ? 'y1' : 'y0';
+      const targetKey = `${scopePrefix}:${revision}:${yumiCompatFlag}`;
       if (force || !revision || targetKey !== lastSyncedSimpleRosterKey) {
         const wrote = await writeSimpleRosterChatVar(encoded);
         if (wrote) {
@@ -1881,6 +2117,7 @@
               unchanged: Boolean(payload.unchanged),
               enabled: simpleRosterState.enabled,
               mode: simpleRosterState.mode,
+              yumiCompat: isYumiCompatActive(),
               revision,
             }));
           }
@@ -1917,26 +2154,183 @@
     }).catch(() => {});
   };
 
+  const stripYumiTrMarkers = (text) => String(text || '').replace(YUMI_TR_MARKER_RE, '');
+
   const stripSimpleThinkingBlocks = (text) => String(text || '')
     .replace(SIMPLE_THINK_BLOCK_RE, '')
     .replace(SIMPLE_UNCLOSED_THINK_RE, '');
 
+  const normalizeSimpleCutVariants = (text) => String(text || '')
+    .replace(SIMPLE_CUT_NORM_OPEN_RE, SIMPLE_CUT_OPEN)
+    .replace(SIMPLE_CUT_NORM_CLOSE_RE, SIMPLE_CUT_CLOSE)
+    .replace(SIMPLE_CUT_NORM_CHARS_RE, '«chars=$1$2»')
+    .replace(SIMPLE_CUT_NORM_NEW_NPCS_RE, '«new_npcs=$1$2»')
+    .replace(SIMPLE_CUT_NORM_MOMENT_RE, '«moment=$1$2»')
+    .replace(SIMPLE_CUT_NORM_SPLIT_RE, '$1\n');
+
+  const isValidClosedSimpleCutInner = (inner) => {
+    const raw = String(inner || '');
+    if (raw.length > SIMPLE_CUT_MAX_INNER_CHARS) return false;
+    if (SIMPLE_CUT_FIELD_HINT_RE.test(raw)) return true;
+    const trimmed = raw.trim();
+    return Boolean(trimmed) && trimmed.length <= 600 && !trimmed.includes('\n\n');
+  };
+
+  const tryRecoverUnclosedBareCutJs = (text, openEnd, limitEnd) => {
+    const stopAt = Number.isInteger(limitEnd) ? limitEnd : text.length;
+    let scan = openEnd;
+    let lastFieldEnd = -1;
+    let sawField = false;
+    while (scan < stopAt) {
+      let lineStart = scan;
+      const tail = text.slice(scan, stopAt);
+      const nlMatch = /^[ \t]*\r?\n[ \t]*/.exec(tail);
+      if (nlMatch) {
+        lineStart = scan + nlMatch[0].length;
+      } else if (scan === openEnd) {
+        const spMatch = /^[ \t]+/.exec(tail);
+        if (spMatch) lineStart = scan + spMatch[0].length;
+      } else {
+        break;
+      }
+      if (lineStart >= stopAt) break;
+      const nlIdx = text.indexOf('\n', lineStart);
+      let lineStop = nlIdx >= 0 && nlIdx < stopAt ? nlIdx : stopAt;
+      if (lineStop > lineStart && text[lineStop - 1] === '\r') lineStop -= 1;
+      const tLine = text.slice(lineStart, lineStop).trim();
+      if (tLine.startsWith('«') && tLine.endsWith('»')) {
+        const body = tLine.slice(1, -1);
+        if (!body.includes('»') && /^\s*(?:chars|new_npcs|moment)\s*[=:：]/i.test(body)) {
+          sawField = true;
+          lastFieldEnd = lineStop;
+          scan = lineStop;
+          continue;
+        }
+      }
+      break;
+    }
+    if (!sawField || lastFieldEnd < 0) return -1;
+    const after = text.slice(lastFieldEnd, stopAt);
+    const hasBlankLineFollow = /^[ \t]*\r?\n[ \t]*\r?\n\s*\S/.test(after);
+    const hasNextCutFollow = Number.isInteger(limitEnd)
+      && (/^[ \t\r\n]*<!--[ \t\r\n]*$/.test(after) || after.trim() === '');
+    return (hasBlankLineFollow || hasNextCutFollow) ? lastFieldEnd : -1;
+  };
+
+  const findNextClosedSimpleCutSpan = (text, startPos) => {
+    let searchPos = startPos || 0;
+    let prefixFloor = searchPos;
+    const len = text.length;
+    while (searchPos < len) {
+      const openStart = text.indexOf(SIMPLE_CUT_OPEN, searchPos);
+      if (openStart < 0) return null;
+      const openEnd = openStart + SIMPLE_CUT_OPEN.length;
+      if (openStart > 0 && text[openStart - 1] === '`' && openEnd < len && text[openEnd] === '`') {
+        searchPos = openEnd;
+        prefixFloor = searchPos;
+        continue;
+      }
+      let blockStart = openStart;
+      let hasCommentWrap = false;
+      const prefixStart = Math.max(prefixFloor, openStart - 128);
+      const prefix = text.slice(prefixStart, openStart);
+      const commentOpenMatch = /<!--\s*$/.exec(prefix);
+      if (commentOpenMatch) {
+        blockStart = prefixStart + commentOpenMatch.index;
+        hasCommentWrap = true;
+      }
+      const closeStart = text.indexOf(SIMPLE_CUT_CLOSE, openEnd);
+      const nextOpen = text.indexOf(SIMPLE_CUT_OPEN, openEnd);
+      const commentCloseStart = hasCommentWrap ? text.indexOf('-->', openEnd) : -1;
+
+      if (hasCommentWrap && commentCloseStart >= 0
+          && (closeStart < 0 || commentCloseStart < closeStart)
+          && (nextOpen < 0 || commentCloseStart < nextOpen)) {
+        const cleanedInner = text
+          .slice(openEnd, commentCloseStart)
+          .replace(SIMPLE_CUT_BROKEN_CLOSE_TAIL_RE, '')
+          .trim();
+        const commentCloseEnd = commentCloseStart + 3;
+        if (SIMPLE_CUT_FIELD_HINT_RE.test(cleanedInner)
+            && cleanedInner.length <= SIMPLE_CUT_MAX_INNER_CHARS) {
+          return { blockStart, blockEnd: commentCloseEnd, inner: cleanedInner };
+        }
+        searchPos = commentCloseEnd;
+        prefixFloor = searchPos;
+        continue;
+      }
+
+      if (nextOpen >= 0 && (closeStart < 0 || nextOpen < closeStart)) {
+        if (!hasCommentWrap) {
+          const recoveredEnd = tryRecoverUnclosedBareCutJs(text, openEnd, nextOpen);
+          if (recoveredEnd >= 0) {
+            return {
+              blockStart,
+              blockEnd: recoveredEnd,
+              inner: text.slice(openEnd, recoveredEnd).trim(),
+            };
+          }
+        }
+        searchPos = openEnd;
+        prefixFloor = searchPos;
+        continue;
+      }
+
+      if (closeStart >= 0) {
+        const inner = text.slice(openEnd, closeStart);
+        if (isValidClosedSimpleCutInner(inner)) {
+          let blockEnd = closeStart + SIMPLE_CUT_CLOSE.length;
+          if (hasCommentWrap) {
+            const afterClose = text.slice(blockEnd);
+            const trailMatch = /^(?:\s*«\/soya_cut»)?\s*-->/.exec(afterClose);
+            if (trailMatch) {
+              blockEnd += trailMatch[0].length;
+            }
+          }
+          return { blockStart, blockEnd, inner: inner.trim() };
+        }
+        searchPos = openEnd;
+        prefixFloor = searchPos;
+        continue;
+      }
+
+      if (!hasCommentWrap) {
+        const recoveredEnd = tryRecoverUnclosedBareCutJs(text, openEnd, null);
+        if (recoveredEnd >= 0) {
+          return {
+            blockStart,
+            blockEnd: recoveredEnd,
+            inner: text.slice(openEnd, recoveredEnd).trim(),
+          };
+        }
+      }
+      searchPos = openEnd;
+      prefixFloor = searchPos;
+    }
+    return null;
+  };
+
   const extractClosedSimpleCuts = (text) => {
-    if (typeof text !== 'string' || !text.includes(SIMPLE_CUT_CLOSE)) return [];
-    const cleaned = stripSimpleThinkingBlocks(text);
-    if (!cleaned.includes(SIMPLE_CUT_CLOSE)) return [];
+    if (typeof text !== 'string' || !SIMPLE_CUT_LOOSE_HINT_RE.test(text)) return [];
+    const stripped = stripSimpleThinkingBlocks(text);
+    if (!SIMPLE_CUT_LOOSE_HINT_RE.test(stripped)) return [];
+    const cleaned = normalizeSimpleCutVariants(stripped);
+    if (!cleaned.includes(SIMPLE_CUT_OPEN)) return [];
     const cuts = [];
     let prevEnd = 0;
     const accParts = [];
-    SIMPLE_CUT_BLOCK_RE.lastIndex = 0;
-    let match;
-    while ((match = SIMPLE_CUT_BLOCK_RE.exec(cleaned)) !== null) {
-      const delta = cleaned.slice(prevEnd, match.index).trim();
-      prevEnd = match.index + match[0].length;
+    while (true) {
+      const span = findNextClosedSimpleCutSpan(cleaned, prevEnd);
+      if (!span) break;
+      const delta = stripYumiTrMarkers(cleaned.slice(prevEnd, span.blockStart))
+        .replace(/^\s*-->/, '')
+        .replace(/<!--\s*$/, '')
+        .trim();
+      prevEnd = span.blockEnd;
       if (delta) accParts.push(delta);
       cuts.push({
         cut_index: cuts.length,
-        raw: String(match[1] || '').trim(),
+        raw: span.inner,
         delta_text: delta,
         accumulated_text: accParts.join('\n\n'),
       });
@@ -1946,7 +2340,7 @@
 
   const dispatchSimpleCutsFromText = (text) => {
     if (!settings.configured || !baseEndpoint) return;
-    if (typeof text !== 'string' || !text.includes(SIMPLE_CUT_CLOSE)) return;
+    if (typeof text !== 'string' || !SIMPLE_CUT_LOOSE_HINT_RE.test(text)) return;
     const cuts = extractClosedSimpleCuts(text);
     if (!cuts.length) return;
     const firstRaw = cuts[0].raw;
@@ -2016,7 +2410,7 @@
     const token = ++simpleStrongWatchToken;
     simpleStrongWatchActive = true;
     const intervalMs = useFastCbs ? SIMPLE_STRONG_WATCH_MS : SIMPLE_STRONG_WATCH_FALLBACK_MS;
-    const userBaseline = String(initialUserText || '').trim();
+    const userBaseline = stripYumiTrMarkers(initialUserText).trim();
     const initialBaselineLen = Number.isInteger(baselineMsgLen) && baselineMsgLen >= 0
       ? baselineMsgLen
       : -1;
@@ -2086,34 +2480,42 @@
             latestText = nlIdx >= 0 ? combined.slice(nlIdx + 1) : combined;
             currentMsgId = /^-?\d+$/.test(rawMsgId) ? Number(rawMsgId) : null;
           }
-          const trimmed = latestText.trim();
-          const hasReadableText = Boolean(trimmed) && trimmed !== '{{lastmessage}}';
+          const unwrappedLatest = stripYumiTrMarkers(latestText).trim();
+          const hasYumiMarker = latestText.includes('yumi-tr:v1:');
+          const hasYumiMarkerOnly = hasYumiMarker && unwrappedLatest.length === 0;
+          const hasReadableText = Boolean(unwrappedLatest) && unwrappedLatest !== '{{lastmessage}}';
+          const idleFallbackStopMs = (hasYumiMarker || isYumiCompatActive())
+            ? SIMPLE_STRONG_IDLE_FALLBACK_STOP_YUMI_MS
+            : SIMPLE_STRONG_IDLE_FALLBACK_STOP_MS;
           let isAssistantStream = false;
-          if (baselineMsgId !== null && currentMsgId !== null) {
-            if (expectUserPush) {
-              if (currentMsgId >= baselineMsgId + 2 && hasReadableText) {
-                isAssistantStream = true;
-              } else if (currentMsgId === baselineMsgId + 1
-                  && hasReadableText
-                  && trimmed !== userBaseline) {
-                if (latestText.includes(SIMPLE_CUT_CLOSE)
-                    || (candidateMsgLen >= 0 && latestText.length !== candidateMsgLen)) {
+          if (!hasYumiMarkerOnly) {
+            if (baselineMsgId !== null && currentMsgId !== null) {
+              if (expectUserPush) {
+                if (currentMsgId >= baselineMsgId + 2 && hasReadableText) {
                   isAssistantStream = true;
-                } else {
-                  candidateMsgLen = latestText.length;
+                } else if (currentMsgId === baselineMsgId + 1
+                    && hasReadableText
+                    && unwrappedLatest !== userBaseline) {
+                  if (latestText.includes(SIMPLE_CUT_CLOSE)
+                      || SIMPLE_CUT_CLOSE_HINT_RE.test(latestText)
+                      || (candidateMsgLen >= 0 && latestText.length !== candidateMsgLen)) {
+                    isAssistantStream = true;
+                  } else {
+                    candidateMsgLen = latestText.length;
+                  }
                 }
+              } else if (currentMsgId >= baselineMsgId + 1 && hasReadableText) {
+                isAssistantStream = true;
+              } else if (currentMsgId === baselineMsgId
+                  && hasReadableText
+                  && initialBaselineLen >= 0
+                  && latestText.length > initialBaselineLen) {
+                // Continue-response mode appends directly onto the existing last message.
+                isAssistantStream = true;
               }
-            } else if (currentMsgId >= baselineMsgId + 1 && hasReadableText) {
-              isAssistantStream = true;
-            } else if (currentMsgId === baselineMsgId
-                && hasReadableText
-                && initialBaselineLen >= 0
-                && latestText.length > initialBaselineLen) {
-              // Continue-response mode appends directly onto the existing last message.
-              isAssistantStream = true;
+            } else {
+              isAssistantStream = hasReadableText && unwrappedLatest !== userBaseline;
             }
-          } else {
-            isAssistantStream = hasReadableText && trimmed !== userBaseline;
           }
           if (isAssistantStream) {
             if (!simpleStrongSawStreaming || latestText.length !== lastObservedLen) {
@@ -2144,7 +2546,7 @@
                     stopSimpleStrongStreamWatcher();
                     return;
                   }
-                } else if ((now - lastGrowthAt) >= SIMPLE_STRONG_IDLE_FALLBACK_STOP_MS) {
+                } else if ((now - lastGrowthAt) >= idleFallbackStopMs) {
                   stopSimpleStrongStreamWatcher();
                   return;
                 }
@@ -2161,7 +2563,7 @@
                   stopSimpleStrongStreamWatcher();
                   return;
                 }
-              } else if ((now - lastGrowthAt) >= SIMPLE_STRONG_IDLE_FALLBACK_STOP_MS) {
+              } else if ((now - lastGrowthAt) >= idleFallbackStopMs) {
                 stopSimpleStrongStreamWatcher();
                 return;
               }
@@ -3098,6 +3500,7 @@
       }
 
       const operationMode = await readModuleOperationMode();
+      await readModuleYumiCompatToggle();
       if (typeof Risuai?.getCurrentLorebookEntries !== 'function') {
         moduleVersionCheck = {
           checking: false,
@@ -3256,7 +3659,7 @@
       } else if (check.detectedVersion !== null) {
         detectedHtml = `<code class="compare-value">soya-v${check.detectedVersion}</code><span class="compare-meta">${escapeHtml(REQUIRED_MODULE_LABEL)} 이상이 필요합니다.</span>`;
       } else {
-        detectedHtml = `<span class="compare-value">구버전(v74 이하) 또는 v75 미활성</span>${metaText ? `<span class="compare-meta">${escapeHtml(metaText)}</span>` : ''}`;
+        detectedHtml = `<span class="compare-value">구버전(v74 이하) 또는 ${escapeHtml(REQUIRED_MODULE_LABEL)} 미활성</span>${metaText ? `<span class="compare-meta">${escapeHtml(metaText)}</span>` : ''}`;
       }
     } else if (status === 'missing') {
       detectedHtml = '<span class="compare-value">활성화된 SOYA 삽화 모듈 없음</span>';
@@ -3276,7 +3679,9 @@
     } else if (status === 'outdated') {
       noteText = check.legacyBuild
         ? `이전 ${REQUIRED_MODULE_LABEL} 빌드가 활성화되어 있습니다. Risu 설정 → 모듈에서 기존 모듈을 삭제하거나 끈 뒤 최신 「라이트보드 삽화 ${REQUIRED_MODULE_LABEL}.module.charx」를 다시 가져와 활성화하세요.`
-        : `플러그인(v${PLUGIN_VERSION})이 요구하는 ${REQUIRED_MODULE_LABEL} 모듈이 감지되지 않았습니다. 구버전(v74 이하)을 끄고 「라이트보드 삽화 ${REQUIRED_MODULE_LABEL}.module.charx」를 활성화하세요.`;
+        : check.detectedVersion !== null
+          ? `활성화된 모듈(soya-v${check.detectedVersion})이 플러그인(v${PLUGIN_VERSION}) 요구 버전(${REQUIRED_MODULE_LABEL})보다 낮습니다. 구버전을 끄고 「라이트보드 삽화 ${REQUIRED_MODULE_LABEL}.module.charx」를 활성화하세요.`
+          : `플러그인(v${PLUGIN_VERSION})이 요구하는 ${REQUIRED_MODULE_LABEL} 모듈이 감지되지 않았습니다. 구버전(v74 이하)을 끄고 「라이트보드 삽화 ${REQUIRED_MODULE_LABEL}.module.charx」를 활성화하세요.`;
     } else if (status === 'missing') {
       noteText = `현재 캐릭터 또는 전역에서 SOYA 삽화 모듈(${REQUIRED_MODULE_LABEL})이 활성화되어 있지 않습니다. Risu 설정 → 모듈에서 「라이트보드 삽화 ${REQUIRED_MODULE_LABEL}.module.charx」를 가져와 활성화하세요.`;
     } else if (status === 'no_character') {
@@ -3297,6 +3702,17 @@
       <div class="compare-grid">
         <div class="compare-item"><span class="compare-label">플러그인 요구 모듈</span><code class="compare-value">${escapeHtml(REQUIRED_MODULE_LABEL)} 이상</code><span class="compare-meta">플러그인 v${escapeHtml(PLUGIN_VERSION)} 기준</span></div>
         <div class="compare-item"><span class="compare-label">감지된 활성 모듈</span>${detectedHtml}</div>
+      </div>
+      <div class="module-download-box">
+        <div class="module-download-copy">
+          <span class="compare-label">모듈 다운로드 링크</span>
+          <a id="lb-v42-module-url-link" class="module-download-link" href="${escapeHtml(MODULE_DOWNLOAD_URL)}" target="_blank" rel="noopener noreferrer">${escapeHtml(MODULE_DOWNLOAD_URL)}</a>
+          <span class="compare-meta">플러그인과 모듈은 함께 업데이트됩니다. 다운로드 열기 또는 링크 복사를 이용하세요.</span>
+        </div>
+        <div class="module-download-actions">
+          <button id="lb-v42-open-module-url" class="btn-secondary btn-sm" type="button">다운로드 열기</button>
+          <button id="lb-v42-copy-module-url" class="btn-secondary btn-sm" type="button">${escapeHtml(moduleLinkCopyFeedback || '링크 복사')}</button>
+        </div>
       </div>
       <div class="btn-row"><button id="lb-v42-check-module-version" class="btn-secondary" ${check.checking ? 'disabled' : ''}>${check.checking ? '확인 중...' : '모듈 버전 다시 확인'}</button></div>
       <p class="compare-note">${escapeHtml(noteText)}</p>
@@ -3473,6 +3889,13 @@
             : llmRelayState.connected
               ? 'ok'
               : 'working';
+    const yumiCompatEffective = isYumiCompatActive();
+    const yumiCompatBadgeText = settings.yumiTranslatorCompat
+      ? '활성'
+      : moduleYumiCompatEnabled
+        ? '활성 (모듈 토글)'
+        : '꺼짐';
+    const yumiCompatBadgeTone = yumiCompatEffective ? 'ok' : '';
     const settingsDotClass = llmRelayState.status === 'error' && settings.llmRelayEnabled
       ? 'error'
       : (armed || watchSawActive || (settings.llmRelayEnabled && llmRelayState.connected))
@@ -3589,7 +4012,7 @@
         #${ROOT_ID} .btn-danger:hover:not(:disabled){background:#441e2a;border-color:#94384c}
         #${ROOT_ID} .btn-sm{padding:5px 10px;font-size:12px;border-radius:8px}
         #${ROOT_ID} button:disabled{opacity:.45;cursor:not-allowed}
-        #${ROOT_ID} button:focus-visible,#${ROOT_ID} input:focus-visible,#${ROOT_ID} select:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
+        #${ROOT_ID} button:focus-visible,#${ROOT_ID} a:focus-visible,#${ROOT_ID} input:focus-visible,#${ROOT_ID} select:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
         #${ROOT_ID} .status-badge{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:650;padding:3px 9px;border-radius:999px;border:1px solid #313e59;background:#1c2538;color:#cbd5e1;font-variant-numeric:tabular-nums}
         #${ROOT_ID} .status-badge .dot{width:7px;height:7px;border-radius:50%;background:#7e8ba3;flex-shrink:0}
         #${ROOT_ID} .status-badge.ok{background:rgb(16 185 129 / 13%);border-color:rgb(52 211 153 / 38%);color:#6ee7b7}
@@ -3612,6 +4035,11 @@
         #${ROOT_ID} .compare.working{border-left-color:#60a5fa}
         #${ROOT_ID} .compare-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
         #${ROOT_ID} .compare-item{border:1px solid #232f45;border-radius:10px;background:#0c111b;padding:10px 12px;min-width:0}
+        #${ROOT_ID} .module-download-box{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:10px;padding:10px 12px;border:1px solid #232f45;border-radius:10px;background:#0c111b}
+        #${ROOT_ID} .module-download-copy{min-width:0;flex:1}
+        #${ROOT_ID} .module-download-link{display:inline-block;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.45;color:#60a5fa;text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
+        #${ROOT_ID} .module-download-link:hover{color:#93c5fd}
+        #${ROOT_ID} .module-download-actions{display:inline-flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap}
         #${ROOT_ID} .compare-label{display:block;font-size:11px;font-weight:600;color:#8fa0bc;margin-bottom:5px}
         #${ROOT_ID} .compare-value{display:block;font-size:12px;color:#f1f5f9;overflow-wrap:anywhere}
         #${ROOT_ID} .compare-value.muted{color:#8fa0bc}
@@ -3657,8 +4085,8 @@
         #${ROOT_ID} code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#cbd5e1;overflow-wrap:anywhere}
         #${ROOT_ID} .empty{color:#8fa0bc;font-size:13px;padding:26px 14px;text-align:center;border:1px dashed #2b3750;border-radius:10px;background:#0d1320}
         @media(max-width:640px){
-          #${ROOT_ID} .model-id-row{flex-direction:column;align-items:stretch}
-          #${ROOT_ID} .model-id-actions{justify-content:flex-end}
+          #${ROOT_ID} .model-id-row,#${ROOT_ID} .module-download-box{flex-direction:column;align-items:stretch}
+          #${ROOT_ID} .model-id-actions,#${ROOT_ID} .module-download-actions{justify-content:flex-end}
           #${ROOT_ID} .topbar-inner{padding:10px 14px 8px;gap:8px}
           #${ROOT_ID} .tabs-wrap{padding:0 14px 10px}
           #${ROOT_ID} .tab-btn{padding:7px 8px;font-size:12.5px;gap:5px}
@@ -3679,7 +4107,7 @@
           <div class="topbar-inner">
             <div class="title-group">
               <div class="title-row">
-                <h1>soya comfy manager v82</h1>
+                <h1>soya comfy manager v85</h1>
                 <span class="status-badge ${connectionTone}"><span class="dot"></span>${escapeHtml(connectionLabel)}</span>
               </div>
               <div class="sub">삽화 서버 연결 · 주소 비교 · 진행 상태 · LLM 중계</div>
@@ -3780,6 +4208,24 @@
                 </div>
                 <small class="field-help">${armed ? '삽화 세션을 기다리는 중입니다.' : watchSawActive ? '활성 삽화 세션을 추적 중입니다.' : '일반 생성과 모듈의 전체·개별 생성 버튼을 자동 감지합니다.'} · 대기 중 요청 없음 (감지 ${Math.round(discoveryPollMs / 1000)}초 / 활성 ${Math.round(pollMs / 1000)}초 · Health 5분 캐시)</small>
               </div>
+            </section>
+            <section class="card">
+              <div class="card-head">
+                <h2 class="card-title">Yumi Translator 실시간 호환</h2>
+                <span class="status-badge ${yumiCompatBadgeTone}"><span class="dot"></span>${escapeHtml(yumiCompatBadgeText)}</span>
+              </div>
+              <div class="setting-row">
+                <div class="setting-copy">
+                  <label class="setting-title" for="lb-v42-yumi-compat-enabled">Yumi Translator 실시간 호환 활성화</label>
+                  <span class="setting-desc">Yumi Translator 사용 시 심플 모드 컷 가이드를 별도 시스템 메시지로 분리하고 컷 마커를 HTML 주석(&lt;!-- «soya_cut» ... «/soya_cut» --&gt;)으로 감싸 번역 중 마커 손상·삭제를 방지합니다.</span>
+                </div>
+                <label class="switch">
+                  <input id="lb-v42-yumi-compat-enabled" type="checkbox" role="switch" ${settings.yumiTranslatorCompat ? 'checked' : ''}>
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              ${moduleYumiCompatEnabled && !settings.yumiTranslatorCompat ? '<div class="alert ok"><strong>모듈 토글 활성화됨</strong><span>Risu 모듈 토글(🌱 SOYA 삽화 → Yumi Translator 실시간 호환)이 켜져 있어 호환 모드가 이미 적용 중입니다.</span></div>' : ''}
+              <small class="field-help">실시간 생성(글을 받아오며 즉시 삽화 요청)을 위해서는 Yumi Translator의 「분할 출력 번역」과 기본 「HTML 주석」 보호 규칙이 켜져 있어야 하며, SOYA 삽화 모듈 v79 이상이 필요합니다. 분할 청크 크기(splitMinChunkChars)가 작을수록 첫 삽화 요청이 빨라지며, 비분할 일괄 번역 모드에서는 번역 완료 후 삽화가 생성됩니다.</small>
             </section>
             <section class="card">
               <div class="card-head">
@@ -3887,6 +4333,7 @@
       }
     });
     document.getElementById('lb-v42-close')?.addEventListener('click', async () => {
+      await closeModuleDownloadModal();
       dashboardOpen = false;
       botSelectInteracting = false;
       dashboardRenderPending = false;
@@ -3935,6 +4382,16 @@
       await saveSettings();
       await renderFloatingWindow({ allowPromptBehindDashboard: true });
       schedulePoll();
+    });
+    document.getElementById('lb-v42-yumi-compat-enabled')?.addEventListener('change', async (event) => {
+      const hadFocus = document.activeElement === event.currentTarget;
+      settings.yumiTranslatorCompat = Boolean(event.currentTarget?.checked);
+      await saveSettings();
+      if (settings.configured && baseEndpoint) {
+        void syncSimpleRoster('yumi-compat-toggle', { force: true, ensureHealth: true });
+      }
+      renderDashboard(true);
+      if (hadFocus) document.getElementById('lb-v42-yumi-compat-enabled')?.focus();
     });
     document.getElementById('lb-v42-llm-relay-enabled')?.addEventListener('change', async (event) => {
       const hadFocus = document.activeElement === event.currentTarget;
@@ -4039,6 +4496,16 @@
     });
     document.getElementById('lb-v42-check-module-version')?.addEventListener('click', () => {
       void inspectActiveModuleVersion();
+    });
+    document.getElementById('lb-v42-open-module-url')?.addEventListener('click', () => {
+      void openModuleDownloadLink();
+    });
+    document.getElementById('lb-v42-module-url-link')?.addEventListener('click', (event) => {
+      event.preventDefault();
+      void openModuleDownloadLink();
+    });
+    document.getElementById('lb-v42-copy-module-url')?.addEventListener('click', () => {
+      void copyModuleDownloadUrl();
     });
     document.getElementById('lb-v42-refresh')?.addEventListener('click', async () => {
       watchEnabled = true;
@@ -4369,6 +4836,9 @@
       characterSyncTimer = null;
       if (copyFeedbackTimer !== null) clearTimeout(copyFeedbackTimer);
       copyFeedbackTimer = null;
+      if (moduleLinkCopyFeedbackTimer !== null) clearTimeout(moduleLinkCopyFeedbackTimer);
+      moduleLinkCopyFeedbackTimer = null;
+      await closeModuleDownloadModal();
       if (modelCopyFeedbackTimer !== null) clearTimeout(modelCopyFeedbackTimer);
       modelCopyFeedbackTimer = null;
       if (delayedMenuCheckTimer !== null) clearTimeout(delayedMenuCheckTimer);

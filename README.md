@@ -6,9 +6,15 @@ RisuAI의 생성 이벤트를 감지해 삽화 서버 진행 상태를 표시하
 
 ## 함께 배포하는 구성
 
-- `module/라이트보드 삽화 soya-v74.module.charx`: 현재 배포 모듈. 이미지 생성 실패 팝업에서 플러그인의 `RISU 이미지 생성 주소 비교` 확인 경로와 실제 Risu 설정 경로를 단계별로 안내
+- `module/라이트보드 삽화 soya-v80.module.charx`: 현재 배포 모듈. `<Thoughts>` 등 사고 블록 내부나 인라인 언급의 미닫힘 `«soya_cut»`이 첫 실제 컷·초반 문단을 삼키던 문제를 수정하고, 미닫힘 주석/베어 컷 복구 및 `<< >>`·`《 》`·`[C]` 보존을 포함한 `SOYA 컷 보정 1~5` 보강 적용(`soya-v79` Yumi Translator 호환·`soya-v78` 라이브 배경 레이어·`soya-v76` 스크롤 안정화 포함)
+- `module/라이트보드 삽화 soya-v79.module.charx`: 이전 배포 모듈. `Yumi Translator` 실시간 호환 토글(`editRequest` 별도 시스템 메시지, HTML 주석 래핑 컷 보호, `syncBaseline` 보존)
+- `module/라이트보드 삽화 soya-v78.module.charx`: 이전 배포 모듈. 본문 삽화·에셋의 라이브 레이어를 KEYVISUAL과 동일한 CSS `background-image` 레이어(`.lb-xnai-server-live-bg`)로 표시 시점 변환해 서버 URL 실패·LNA 차단 시 Chromium 엑박 아이콘/외곽선을 제거(`soya-v77`의 `SOYA 컷 보정 1~6` 정규식 및 `soya-v76` 스크롤 안정화 포함)
+- `module/라이트보드 삽화 soya-v77.module.charx`: 이전 배포 모듈. `SOYA 컷 보정 1~6` 출력 정규식 포함
+- `module/라이트보드 삽화 soya-v76.module.charx`: 이전 배포 모듈. 인레이 로딩 중 스크롤 튐 방지(`min-height` 붕괴 차단, 삽화 래퍼 국소 `overflow-anchor: none`, 최근 턴 미치수 `loading="eager"` 폴백, 서버 매니페스트 `dimensions` 기반 `w`/`h` 저장 및 `원본(auto)` 비율 0px 레이아웃 예약)
+- `module/라이트보드 삽화 soya-v75.module.charx`: 이전 배포 모듈. 심플 컷 마커 라이브 흐름(`«soya_cut»`) 및 연결 확인 메인 스레드 지연 보정 지원
+- `module/라이트보드 삽화 soya-v74.module.charx`: 이전 배포 모듈. 이미지 생성 실패 팝업에서 플러그인의 `RISU 이미지 생성 주소 비교` 확인 경로와 실제 Risu 설정 경로를 단계별로 안내
 - `module/backend/라이트보드 백엔드 5.0.1-soya-v73.module.charx`: 긴 채팅에서 메뉴·마커 편집 지연을 줄인 백엔드 호환 수정본. 기존 백엔드와 중복 활성화하지 않고 교체하여 사용
-- `lightboard_illust_status.js`: Soya Comfy 플러그인 v76. 표시 버전과 자동 업데이트 버전을 같은 번호로 사용하며, 플로팅 진행창(DOM) 감지·렌더링 안정화 및 `설정` 탭의 옵트인 `공방 LLM 중계`(`Risuai.runLLMModel` 브리지)를 포함
+- `lightboard_illust_status.js`: Soya Comfy 플러그인 v85. 표시 버전과 자동 업데이트 버전을 같은 번호로 사용하며, `soya-v80` 모듈 버전 점검, 사고 블록·미닫힘 오프너·변형 괄호 대응 실시간 컷 감시, `Yumi Translator` 실시간 호환, 심플 로스터 동기화, 플로팅 진행창(DOM) 감지·렌더링 안정화 및 `설정` 탭의 옵트인 `공방 LLM 중계`(`Risuai.runLLMModel` 브리지)를 포함
 - `module/라이트보드 삽화 soya-v73.module.charx`: 이전 배포 모듈. 라이트보드 백엔드 5.0.1 호환 및 여러 문장 사이에 DRAW POINT 지정 지원
 - `module/라이트보드 삽화 soya-v72.module.charx`: 이전 배포 모듈
 - `module/라이트보드  삽화 4.1.0-soya-v71.module.charx`: 이전 배포 모듈. `종류`에서 `삽화 / 감정 삽화`를 선택하고 해당 공방으로 요청

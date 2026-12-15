@@ -1,5 +1,40 @@
 # Changelog
 
+## v85 / soya-v80
+
+- `<Thoughts>`·`<think>` 등 사고 블록 내부나 본문·백틱 인용 안에 닫히지 않은 `«soya_cut»` 언급(예: ``- Integrate 10–20 `«soya_cut»` markers``)이 포함될 때 첫 번째 실제 컷(`<!-- «soya_cut» ... «/soya_cut» -->`)의 닫는 태그까지 통째로 매칭되어 `</Thoughts>`·응답 헤더·초반 문단이 사라지고, 첫 컷 누락·잔여 `-->` 노출·실시간 `cut0_signature` 불일치가 발생하던 문제를 수정했습니다.
+  - **사고 블록·인라인 언급 보호(`findSimpleCutSpan` · `stripSimpleCutMarkers` · `extractSimpleCutsForOutput` · `filterDisplayContextMapped`)**: `<Thoughts>`, `<thought>`, `<think>`, `<thinking>`, `<reasoning>`, `<scratchpad>`를 정확한 태그 쌍으로 탐색해 사고 블록 내부 및 `` `«soya_cut»` `` 인라인 코드 언급을 건너뛰며, `editDisplay`·`stripContext`·`editRequest`·DRAW POINT 편집기·`onOutput` 모두에서 사고 블록 밖으로 매칭이 번지지 않도록 보강했습니다.
+  - **중첩·미닫힘 컷 복구 및 안전 중단**: 두 번째 `«soya_cut»`이 먼저 나오거나 HTML 주석이 `-->`로 먼저 닫힌 경우 앞선 미닫힘 오프너가 후속 본문을 삼키지 않도록 차단하고, `<!-- «soya_cut» ... -->`(닫는 태그 누락) 및 빈 줄로 종료된 미닫힘 베어 컷을 안전하게 복구합니다. 스트리밍 중 미완성 꼬리 마커 숨김도 실제 컷 필드가 이어지는 경우에만 적용해 본문 전체가 잘리는 현상을 방지했습니다.
+  - **`SOYA 컷 보정 1~5` 출력 정규식 보강**: `<< >>`, `《 》`, `〈 〉`, `⟨ ⟩`, `⟪ ⟫`, `&laquo;`/`&raquo;` 변형 괄호를 지원하고, 필드 보정 후방탐색이 `«soya_cut»`·`-->`·닫는 사고 태그에서 멈추도록 제한했으며, `moment`/`chars`/`new_npcs` 값 안의 `[C]` 같은 대괄호가 잘리지 않도록 개선했습니다.
+  - **플러그인 실시간 감시 일치(`lightboard_illust_status.js` v85)**: `extractClosedSimpleCuts`를 모듈과 동일한 사고 태그 쌍·비탐욕 스캐너·변형 컷 정규화로 통일해 실시간 `simple-cut`과 최종 `simple_attach` 결과를 일치시켰습니다.
+- 플러그인 버전을 `v85`, 모듈을 `soya-v80`(`module/라이트보드 삽화 soya-v80.module.charx`)로 올리고 플러그인 요구 모듈 버전을 `soya-v80`으로 갱신했습니다.
+
+## v84 / soya-v79
+
+- `Yumi Translator` 환경에서 심플 모드 실시간 삽화 생성(스트리밍 중 컷 마커 감지·선행 요청)을 사용할 수 있도록 **`Yumi Translator 실시간 호환`** 토글을 모듈(`🌱 SOYA 삽화`)과 플러그인(`설정` 탭)에 추가했습니다.
+  - **컷 가이드 유실 방지(`editRequest`)**: PocketRisu에서 모듈 `editRequest`가 `Yumi Translator`의 `beforeRequest` 치환기보다 먼저 실행되어, 기본값(`preserveUserExternalData: false`)에서 사용자 메시지에 덧붙인 컷 가이드가 통째로 삭제되던 문제를 해결했습니다. 호환 모드가 켜져 있거나 대상 메시지에 `yumi-tr` 마커가 있으면 가이드를 별도 후행 `system` 메시지로 삽입합니다.
+  - **번역 중 컷 마커 보호(`htmlComment`)**: 호환 모드가 켜지면 메인 LLM에 `<!-- «soya_cut» ... «/soya_cut» -->` HTML 주석 형식으로 컷 마커를 출력하도록 지시합니다. `Yumi Translator` 기본 보호 규칙(`builtins.htmlComment: true`)이 마커를 원문 그대로 보호해 `chars`·`new_npcs`·`moment`가 번역·손상되지 않으며 실시간 `simple-cut`과 최종 `simple_attach`의 `cut0_signature`가 일치합니다.
+  - **실시간 스트림 감시 보강(`lightboard_illust_status.js` v84)**: `<!-- yumi-tr:v1:...:start/end -->`로 감싸진 사용자 입력과 번역 시작 메타데이터 헤더를 구분해 오탐·조기 중단을 막고, 분할 출력 번역(`splitOutputTranslation`) 중 도착하는 번역 청크의 HTML 주석 래핑 컷 마커를 즉시 감지·전송합니다.
+  - **Yumi 동기화 기준선 보존(`onOutput` · `editDisplay`)**: `yumi-tr` 메시지에서는 `<lb-xnai>` 삽입 시 원본 컷 주석을 보존해 `Yumi Translator`의 `syncBaseline` 비교(`Ot`가 `<lb-xnai>`를 제거한 값)가 깨지지 않도록 해 불필요한 `autoModelSync` 호출을 방지하며, 화면 표시(`editDisplay`)·컨텍스트(`stripContext`)·DRAW POINT 편집기에서는 해당 주석과 `yumi-tr` 마커를 깔끔하게 숨깁니다.
+- 플러그인 버전을 `v84`, 모듈을 `soya-v79`(`module/라이트보드 삽화 soya-v79.module.charx`)로 올리고 플러그인 요구 모듈 버전을 `soya-v79`로 갱신했습니다.
+
+## soya-v78
+
+- 본문 삽화·에셋의 서버 라이브 이미지 레이어(`.lb-xnai-server-live`)가 서버 URL 만료, 오프라인, 또는 헤드리스 Chrome 등의 로컬 네트워크 접근(LNA) 차단으로 로드 실패했을 때 Chromium/Blink에서 좌상단 16×16 깨진 이미지 아이콘(엑박)과 외곽선이 Risu fallback 위에 노출되던 문제를 수정했습니다.
+  - `editDisplay` 시점에 저장 채팅 마크업을 변경하지 않고 KEYVISUAL(`.lb-xnai-server-live-kv-bg`)과 동일하게 본문 삽화·에셋의 `<img class="lb-xnai-server-live">`를 `<span class="lb-xnai-server-live lb-xnai-server-live-bg" style="background-image:url(...)">` 레이어로 변환해 렌더링합니다.
+  - CSS 배경 이미지 로드 실패 시 브라우저가 아무것도 그리지 않아 아래 Risu PNG fallback이 엑박 없이 깨끗하게 유지되며, 정상 정적·애니메이션(PNG/GIF/WebP/AVIF) 이미지는 본문(`cover`, `border-radius: 0.4em`)과 확대보기(`:popover-open`, `contain`, `border-radius: 0.5em`)에서 동일하게 표시되고 Risu `hideAllImages` 설정도 그대로 준수합니다.
+  - `soya-v77`에 추가된 `SOYA 컷 보정 1~6` 출력 정규식을 그대로 보존하면서 모듈 파일명과 내부 버전 식별자를 `soya-v78` / `lb-xnai-module-v78`로 일치시켰습니다.
+
+## v83 / soya-v76
+
+- 인레이 이미지 로딩·치환 중 채팅 스크롤이 위로 튀는 현상을 모듈과 서버 매니페스트 양쪽에서 해결했습니다.
+  - `.lb-xnai-inlay-wrapper`, `.lb-xnai-kv-wrapper`, `.lb-xnai-asset-wrapper`에만 국소 `overflow-anchor: none`을 적용해 높이 변화·플레이스홀더 치환 중 브라우저 스크롤 앵커가 본문 문단에 고정되도록 했습니다.
+  - 치수 정보가 없는 기존 채팅에서도 `.lb-xnai-server-media`가 `100px → 0px`로 주저앉지 않도록 `min-height: 100px`를 유지(`:popover-open` 확대보기에서는 `min-height: 0` 해제)하고, 최근 1~2턴의 미치수 `원본(auto)` 일반/에셋 삽화는 표시 시점에 `lb-xnai-server-live`를 `loading="eager"`로 전환합니다.
+  - 서버 매니페스트(`/s/{key}?m=1`)의 선택적 `dimensions` 필드를 읽어 모든 `<lb-xnai>` 생성·재생성·편집·에셋 리롤 경로에서 원본 치수(`w`, `h`)를 저장합니다.
+  - `원본(auto)` 표시 시 저장된 `w`/`h`로 `--lb-xnai-inline-ratio`와 `--lb-xnai-kv-ratio`를 주입하고 `.lb-xnai-server-media` 및 내부 `div[data-inlay-id]` 플레이스홀더 높이를 최종 비율에 정확히 맞춰 원본 비율을 크롭 없이 유지하면서 로딩 전후 레이아웃 시프트를 제거했습니다.
+- 플러그인 버전을 `v83`으로 올리고 요구 모듈 버전을 `soya-v76`으로 갱신했습니다. 구버전 모듈 감지 문구가 실제 감지 버전(`soya-v75` 등)과 요구 버전을 정확히 표시하도록 보완했습니다.
+- 플러그인 헤더(`//@link`)와 대시보드 `메인` 탭의 `SOYA 삽화 모듈 버전 확인` 카드에 모듈 다운로드 링크(`https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh`) 및 `다운로드 열기`·`링크 복사` 버튼을 추가했습니다.
+
 ## v76
 
 - 플로팅 진행창(DOM) 표시 및 생성 신호 감지를 대폭 안정화했습니다.
