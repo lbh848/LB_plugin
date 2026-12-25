@@ -1,7 +1,7 @@
 //@name lightboard-illust-status-v42
-//@display-name soya comfy manager plugin v85
+//@display-name soya comfy manager plugin v86
 //@api 3.0
-//@version 85
+//@version 86
 //@author soya
 //@update-url https://raw.githubusercontent.com/lbh848/LB_plugin/main/lightboard_illust_status.js
 //@link https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh SOYA 삽화 모듈 다운로드
@@ -136,7 +136,14 @@
   let timer = null;
   let polling = false;
   let dashboardOpen = false;
+  let dashboardPollPaused = false;
+  let endpointGeneration = 0;
+  let activePollId = 0;
+  let activePollEndpointGen = 0;
   let watchEnabled = true;
+  const isEndpointInputActive = () => (
+    endpointEditing || document.activeElement?.id === 'lb-v42-endpoint'
+  );
   let armedUntil = 0;
   let watchSawActive = false;
   let inactiveConfirmationPolls = 0;
@@ -196,7 +203,7 @@
   const COMPLETION_CONFIRM_POLLS = 3;
   const COMPLETION_DISPLAY_MS = 8000;
   const CHARACTER_SYNC_DEBOUNCE_MS = 500;
-  const PLUGIN_VERSION = '85';
+  const PLUGIN_VERSION = '86';
   const REQUIRED_MODULE_VERSION = 80;
   const REQUIRED_MODULE_LABEL = `soya-v${REQUIRED_MODULE_VERSION}`;
   const MODULE_DOWNLOAD_URL = 'https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh';
@@ -533,6 +540,7 @@
 
   const fetchJson = async (pathname, options = {}) => {
     const method = String(options.method || 'GET').toUpperCase();
+    const targetEndpoint = String(options.endpoint || baseEndpoint || '');
     const requestOptions = {
       method,
       networkRoute: 'local_network',
@@ -543,7 +551,7 @@
       requestOptions.headers = { 'Content-Type': 'application/json' };
       requestOptions.body = JSON.stringify(options.body);
     }
-    const response = await Risuai.nativeFetch(`${baseEndpoint}${pathname}`, {
+    const response = await Risuai.nativeFetch(`${targetEndpoint}${pathname}`, {
       ...requestOptions,
     });
     if (!response?.ok) {
@@ -761,10 +769,10 @@
     }
   };
 
-  const checkImageEndpoint = async () => {
+  const checkImageEndpoint = async ({ forceRender = true } = {}) => {
     if (imageEndpointCheck.checking) return;
     imageEndpointCheck = { ...imageEndpointCheck, checking: true, error: '' };
-    renderDashboard(true);
+    renderDashboard(forceRender);
     try {
       const result = await readRisuFetchLogs();
       if (!result.supported) {
@@ -797,7 +805,7 @@
         error: errorText(error),
       };
     }
-    renderDashboard(true);
+    renderDashboard(forceRender);
   };
 
   const copyTextToClipboard = async (text) => {
@@ -1217,10 +1225,13 @@
 
   const loadBotSelection = async () => {
     if (!settings.configured || !baseEndpoint) return;
+    const myEndpointGen = endpointGeneration;
+    const myEndpoint = baseEndpoint;
     botState = { ...botState, loading: true, error: '' };
     renderDashboard();
     try {
-      const payload = await fetchJson('/api/illustration_context/bridge/bots');
+      const payload = await fetchJson('/api/illustration_context/bridge/bots', { endpoint: myEndpoint });
+      if (myEndpointGen !== endpointGeneration) return;
       const normalized = normalizeBotPayload(payload);
       botState = {
         loading: false,
@@ -1232,9 +1243,10 @@
       };
       void syncSimpleRoster('bot-selection', { force: true });
     } catch (error) {
+      if (myEndpointGen !== endpointGeneration) return;
       botState = { ...botState, loading: false, saving: false, error: errorText(error) };
     }
-    renderDashboard(true);
+    renderDashboard();
   };
 
   const saveBotSelection = async (selected) => {
@@ -1412,6 +1424,19 @@
       llmRelayRetryResolve = null;
       if (done) done();
     }, Math.max(0, ms));
+  });
+
+  const wakeLlmRelay = () => {
+    clearLlmRelayRetryTimer();
+  };
+
+  const waitLlmRelayUntilWake = (generation) => new Promise((resolve) => {
+    if (generation !== llmRelayGeneration) {
+      resolve();
+      return;
+    }
+    clearLlmRelayRetryTimer();
+    llmRelayRetryResolve = resolve;
   });
 
   const stopLlmRelay = () => {
@@ -1715,6 +1740,11 @@
         await waitLlmRelayDelay(400, generation);
         continue;
       }
+      if (dashboardOpen && (dashboardPollPaused || isEndpointInputActive())
+          && !llmRelayState.connected && llmRelayActiveJobs === 0) {
+        await waitLlmRelayUntilWake(generation);
+        continue;
+      }
       if (!llmRelayState.connected && llmRelayState.status !== 'error') {
         llmRelayState = { ...llmRelayState, status: 'connecting' };
         renderDashboard();
@@ -1779,12 +1809,16 @@
     void runLlmRelayLoop(generation);
   };
 
-  const shouldContinuePolling = () => settings.configured && Boolean(baseEndpoint) && watchEnabled && (
-    dashboardOpen
-    || (state.online && activeSessions().length > 0)
-    || watchSawActive
-    || (!watchSawActive && Date.now() < armedUntil)
-  );
+  const shouldContinuePolling = () => {
+    if (!settings.configured || !baseEndpoint || !watchEnabled) return false;
+    if (dashboardOpen && (dashboardPollPaused || isEndpointInputActive())) return false;
+    return (
+      dashboardOpen
+      || (state.online && activeSessions().length > 0)
+      || watchSawActive
+      || (!watchSawActive && Date.now() < armedUntil)
+    );
+  };
 
   const schedulePoll = () => {
     stopTimer();
@@ -1803,7 +1837,7 @@
 
   const pollNow = () => {
     stopTimer();
-    if (!shouldContinuePolling() || polling) return;
+    if (!shouldContinuePolling() || (polling && activePollEndpointGen === endpointGeneration)) return;
     timer = setTimeout(() => {
       timer = null;
       void poll();
@@ -3475,10 +3509,10 @@
     return '';
   };
 
-  const inspectActiveModuleVersion = async () => {
+  const inspectActiveModuleVersion = async ({ forceRender = true } = {}) => {
     if (moduleVersionCheck.checking) return;
     moduleVersionCheck = { ...moduleVersionCheck, checking: true, error: '' };
-    renderDashboard(true);
+    renderDashboard(forceRender);
     try {
       let currentChar = null;
       if (typeof Risuai?.getCharacter === 'function') {
@@ -3495,7 +3529,7 @@
           operationMode: '',
           error: '',
         };
-        renderDashboard(true);
+        renderDashboard(forceRender);
         return;
       }
 
@@ -3512,7 +3546,7 @@
           operationMode,
           error: '',
         };
-        renderDashboard(true);
+        renderDashboard(forceRender);
         return;
       }
 
@@ -3535,7 +3569,7 @@
           operationMode,
           error: '',
         };
-        renderDashboard(true);
+        renderDashboard(forceRender);
         return;
       }
 
@@ -3554,7 +3588,7 @@
           operationMode,
           error: '',
         };
-        renderDashboard(true);
+        renderDashboard(forceRender);
         return;
       }
 
@@ -3594,7 +3628,7 @@
         error: errorText(error),
       };
     }
-    renderDashboard(true);
+    renderDashboard(forceRender);
   };
 
   const renderModuleVersionSection = () => {
@@ -3851,7 +3885,9 @@
       return;
     }
     const configured = settings.configured && Boolean(baseEndpoint);
-    const endpointValue = endpointDraft || (configured ? baseEndpoint : (settings.endpoint || endpointPrefill));
+    const endpointValue = endpointEditing
+      ? endpointDraft
+      : (endpointDraft || (configured ? baseEndpoint : (settings.endpoint || endpointPrefill)));
     const connectionLabel = !configured ? '설정 전' : state.online ? '온라인' : state.checkedAt ? '연결 실패' : '확인 전';
     const connectionTone = !configured ? '' : state.online ? 'ok' : state.checkedAt ? 'error' : 'working';
     const armed = !watchSawActive && Date.now() < armedUntil;
@@ -4107,7 +4143,7 @@
           <div class="topbar-inner">
             <div class="title-group">
               <div class="title-row">
-                <h1>soya comfy manager v85</h1>
+                <h1>soya comfy manager v86</h1>
                 <span class="status-badge ${connectionTone}"><span class="dot"></span>${escapeHtml(connectionLabel)}</span>
               </div>
               <div class="sub">삽화 서버 연결 · 주소 비교 · 진행 상태 · LLM 중계</div>
@@ -4139,7 +4175,7 @@
                 </div>
                 <small class="field-help">한 번 저장하면 같은 서버 주소를 캐릭터 전환 시 자동 반영합니다. 짧은 슬롯 URL은 120자 이하여야 합니다.</small>
               </div>
-              ${state.error ? `<div class="alert error"><strong>연결 오류</strong><span>${escapeHtml(state.error)}</span></div>` : ''}
+              ${state.error ? `<div class="alert error"><strong>연결 오류</strong><span>${escapeHtml(state.error)}</span>${dashboardPollPaused ? '<span>연결 실패로 자동 재시도를 일시 중지했습니다. 새 주소를 입력하고 「저장 및 연결 확인」을 누르거나 「새로고침」으로 다시 시도하세요.</span>' : ''}</div>` : ''}
               ${endpointPersistWarning ? `<div class="alert warn"><strong>캐릭터 주소 반영 안내</strong><span>${escapeHtml(endpointPersistWarning)}</span></div>` : ''}
               <div class="divider"></div>
               <div class="field">
@@ -4319,12 +4355,22 @@
       });
     });
 
+    document.getElementById('lb-v42-endpoint')?.addEventListener('focus', () => {
+      stopTimer();
+    });
     document.getElementById('lb-v42-endpoint')?.addEventListener('input', (event) => {
       endpointDraft = String(event.currentTarget?.value || '');
       endpointEditing = true;
+      stopTimer();
     });
     document.getElementById('lb-v42-endpoint')?.addEventListener('blur', () => {
-      if (!endpointEditing && dashboardRenderPending) renderDashboard();
+      if (!endpointEditing) {
+        if (dashboardRenderPending) renderDashboard();
+        if (!dashboardPollPaused) {
+          schedulePoll();
+          wakeLlmRelay();
+        }
+      }
     });
     document.getElementById('lb-v42-endpoint')?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') {
@@ -4335,10 +4381,14 @@
     document.getElementById('lb-v42-close')?.addEventListener('click', async () => {
       await closeModuleDownloadModal();
       dashboardOpen = false;
+      dashboardPollPaused = false;
+      endpointEditing = false;
+      endpointDraft = '';
       botSelectInteracting = false;
       dashboardRenderPending = false;
       lastDashboardHtml = '';
       await Risuai.hideContainer();
+      wakeLlmRelay();
       if (settings.configured && baseEndpoint
           && (!illustrationSignalListenerId || !illustrationClickListenerId || !regenerationObserver)) {
         void initIllustrationActionSignalBridge();
@@ -4445,7 +4495,13 @@
     document.getElementById('lb-v42-save-check')?.addEventListener('click', async () => {
       try {
         const endpointInput = document.getElementById('lb-v42-endpoint');
-        const endpoint = normalizeEndpoint(endpointInput ? endpointInput.value : endpointDraft);
+        const rawInput = endpointInput ? String(endpointInput.value || '') : endpointDraft;
+        endpointDraft = rawInput;
+        const endpoint = normalizeEndpoint(rawInput);
+        endpointGeneration += 1;
+        const savedGen = endpointGeneration;
+        dashboardPollPaused = false;
+        stopTimer();
         endpointDraft = endpoint;
         endpointEditing = false;
         baseEndpoint = endpoint;
@@ -4484,12 +4540,14 @@
           console.warn(LOG, 'character_endpoint.save_deferred', errorText(error));
         }
         renderDashboard(true);
+        wakeLlmRelay();
         syncLlmRelayState();
         await initIllustrationActionSignalBridge({ allowPromptBehindDashboard: true });
-        if (fetchLogPermissionGranted) await checkImageEndpoint();
+        if (fetchLogPermissionGranted) await checkImageEndpoint({ forceRender: false });
         await poll();
-        if (!botState.bots.length) await loadBotSelection();
+        if (savedGen === endpointGeneration && state.online && !botState.bots.length) await loadBotSelection();
       } catch (error) {
+        endpointEditing = true;
         state = { ...state, online: false, error: errorText(error), checkedAt: Date.now() };
         renderDashboard(true);
       }
@@ -4509,14 +4567,23 @@
     });
     document.getElementById('lb-v42-refresh')?.addEventListener('click', async () => {
       watchEnabled = true;
-      void inspectActiveModuleVersion();
-      if (fetchLogPermissionGranted) await checkImageEndpoint();
+      dashboardPollPaused = false;
+      consecutivePollFailures = 0;
+      wakeLlmRelay();
+      const refreshGen = endpointGeneration;
+      void inspectActiveModuleVersion({ forceRender: false });
+      if (fetchLogPermissionGranted) await checkImageEndpoint({ forceRender: false });
       await poll();
-      if (state.health?.simple_live === true) void syncSimpleRoster('refresh');
-      if (!botState.bots.length) await loadBotSelection();
+      if (refreshGen === endpointGeneration && state.online) {
+        if (state.health?.simple_live === true) void syncSimpleRoster('refresh');
+        if (!botState.bots.length) await loadBotSelection();
+      }
     });
     document.getElementById('lb-v42-arm')?.addEventListener('click', async () => {
       watchEnabled = true;
+      dashboardPollPaused = false;
+      consecutivePollFailures = 0;
+      wakeLlmRelay();
       discoveryEpoch += 1;
       preSignalActiveIds.clear();
       watchSawActive = false;
@@ -4547,11 +4614,14 @@
     });
   };
 
-  const getCompatibleHealth = async () => {
+  const getCompatibleHealth = async (targetEndpoint = baseEndpoint, expectedGen = endpointGeneration) => {
     const now = Date.now();
-    if (state.health && now - healthCheckedAt < HEALTH_CACHE_MS) return state.health;
+    if (targetEndpoint === baseEndpoint && expectedGen === endpointGeneration
+        && state.health && now - healthCheckedAt < HEALTH_CACHE_MS) {
+      return state.health;
+    }
     try {
-      const health = await fetchJson('/api/illustration_context/bridge/health');
+      const health = await fetchJson('/api/illustration_context/bridge/health', { endpoint: targetEndpoint });
       if (health?.ok !== true || safeNumber(health?.version) < 10
           || health?.short_slot_manifest !== true || safeNumber(health?.lookup_key_length) !== 24
           || safeNumber(health?.max_slot_manifest_count) !== MAX_EXACT_SLOT_COUNT
@@ -4561,31 +4631,42 @@
           || health?.asset_reroll !== true) {
         throw new Error('연결된 서버가 필요한 삽화 기능을 지원하지 않습니다. 서버를 업데이트하세요.');
       }
-      healthCheckedAt = now;
+      if (expectedGen === endpointGeneration) {
+        healthCheckedAt = now;
+      }
       return health;
     } catch (error) {
-      console.error(LOG, 'connection.health_failed', baseEndpoint, error);
+      if (expectedGen === endpointGeneration) {
+        console.error(LOG, 'connection.health_failed', targetEndpoint, error);
+      }
       throw new Error(`[플러그인 서버 주소 연결 실패] 대시보드의 서버 HTTPS 주소와 서버 실행 상태를 확인하세요. Risu WebUI URL은 별도 설정입니다. 원인: ${errorText(error)}`);
     }
   };
 
   async function poll() {
-    if (polling || !settings.configured || !baseEndpoint) return;
+    if (!settings.configured || !baseEndpoint) return;
+    if (polling && activePollEndpointGen === endpointGeneration) return;
+    const myPollId = ++activePollId;
+    const myEndpointGen = endpointGeneration;
+    const myEndpoint = baseEndpoint;
     polling = true;
+    activePollEndpointGen = myEndpointGen;
     lastPollStartedAt = Date.now();
     const pollEpoch = discoveryEpoch;
     stopTimer();
     try {
-      const health = await getCompatibleHealth();
+      const health = await getCompatibleHealth(myEndpoint, myEndpointGen);
+      if (myPollId !== activePollId || myEndpointGen !== endpointGeneration) return;
       const [sessionData, botPayload] = await Promise.all([
-        fetchJson('/api/illustration_context/bridge/sessions?limit=20'),
+        fetchJson('/api/illustration_context/bridge/sessions?limit=20', { endpoint: myEndpoint }),
         dashboardOpen
-          ? fetchJson('/api/illustration_context/bridge/bots').catch((e) => {
+          ? fetchJson('/api/illustration_context/bridge/bots', { endpoint: myEndpoint }).catch((e) => {
             console.warn(LOG, 'poll.bot_selection.fetch_failed', errorText(e));
             return null;
           })
           : Promise.resolve(null),
       ]);
+      if (myPollId !== activePollId || myEndpointGen !== endpointGeneration) return;
       // 봇 선택 동기화 — 사용자가 드롭다운을 편집 중이거나 저장 중일 때는 덮어쓰지 않는다.
       // (프론트 삽화 백업 탭이나 다른 곳에서 활성봇을 바꾼 경우 폴링 주기 내 반영)
       if (botPayload && !botState.saving && !botSelectInteracting && botState.draft === botState.selected) {
@@ -4605,7 +4686,10 @@
       }
       if (!Array.isArray(sessionData?.sessions)) throw new Error('sessions response has no array');
       const sessions = await Promise.all(sessionData.sessions.map(enrichSessionSafely));
+      if (myPollId !== activePollId || myEndpointGen !== endpointGeneration) return;
       consecutivePollFailures = 0;
+      dashboardPollPaused = false;
+      wakeLlmRelay();
       state = { online: true, error: '', checkedAt: Date.now(), health, sessions };
       if (health?.simple_live === true
           && (!lastSyncedSimpleRosterKey || (state.checkedAt - lastSimpleRosterPollAt) >= SIMPLE_ROSTER_POLL_INTERVAL_MS)) {
@@ -4678,6 +4762,7 @@
         }
       }
     } catch (error) {
+      if (myPollId !== activePollId || myEndpointGen !== endpointGeneration) return;
       consecutivePollFailures += 1;
       const errMsg = errorText(error);
       const keepActiveFloating = !dashboardOpen
@@ -4689,13 +4774,22 @@
       } else {
         state = { ...state, online: false, error: errMsg, checkedAt: Date.now(), sessions: [] };
       }
-      if (!dashboardOpen && watchSawActive && consecutivePollFailures >= MAX_CONSECUTIVE_BACKGROUND_FAILURES) {
+      if (dashboardOpen) {
+        if (!watchSawActive || consecutivePollFailures >= TRANSIENT_FAILURE_KEEP_FLOATING_LIMIT) {
+          dashboardPollPaused = true;
+          watchSawActive = false;
+          inactiveConfirmationPolls = 0;
+          armedUntil = 0;
+          preSignalActiveIds.clear();
+        }
+      } else if (watchSawActive && consecutivePollFailures >= MAX_CONSECUTIVE_BACKGROUND_FAILURES) {
         watchSawActive = false;
         inactiveConfirmationPolls = 0;
         armedUntil = 0;
         preSignalActiveIds.clear();
       }
     } finally {
+      if (myPollId !== activePollId) return;
       polling = false;
       publishStateChange();
       renderDashboard();
@@ -4711,35 +4805,19 @@
 
   const openDashboard = async () => {
     dashboardOpen = true;
+    dashboardPollPaused = false;
     watchEnabled = true;
+    endpointEditing = false;
     botSelectInteracting = false;
     dashboardRenderPending = false;
     lastDashboardHtml = '';
-    if (!endpointDraft) endpointDraft = settings.endpoint || baseEndpoint || endpointPrefill;
+    endpointDraft = settings.endpoint || baseEndpoint || endpointPrefill;
+    const openEndpointGen = endpointGeneration;
     await Risuai.showContainer('fullscreen');
-    if (settings.configured && baseEndpoint) {
-      try {
-        const result = await persistEndpointForCurrentCharacter(baseEndpoint);
-        await recordSynchronizedCharacter(result.characterId);
-        if (result.changed || debugEnabled) {
-          console.log(LOG, 'character_endpoint.synced', JSON.stringify({
-            source: 'dashboard-open',
-            changed: result.changed,
-            characterId: result.characterId,
-            key: ENDPOINT_VARIABLE_V2,
-          }));
-        }
-        lastCharacterSyncError = '';
-        endpointPersistWarning = '';
-      } catch (error) {
-        endpointPersistWarning = `현재 캐릭터에는 서버 주소를 반영하지 못했습니다: ${errorText(error)} 캐릭터 채팅에서 대시보드를 다시 열면 자동으로 재시도합니다.`;
-        console.warn(LOG, 'character_endpoint.save_deferred', errorText(error));
-      }
-    }
     renderDashboard(true);
-    void inspectActiveModuleVersion();
+    void inspectActiveModuleVersion({ forceRender: false });
     if (fetchLogPermissionGranted) {
-      await checkImageEndpoint();
+      await checkImageEndpoint({ forceRender: false });
     }
     if (settings.configured && baseEndpoint) {
       if (mainDomPermissionGranted
@@ -4747,8 +4825,28 @@
         void initIllustrationActionSignalBridge();
       }
       await poll();
-      if (state.health?.simple_live === true) void syncSimpleRoster('dashboard-open');
-      if (!botState.bots.length) await loadBotSelection();
+      if (dashboardOpen && openEndpointGen === endpointGeneration && state.online) {
+        try {
+          const result = await persistEndpointForCurrentCharacter(baseEndpoint);
+          await recordSynchronizedCharacter(result.characterId);
+          if (result.changed || debugEnabled) {
+            console.log(LOG, 'character_endpoint.synced', JSON.stringify({
+              source: 'dashboard-open',
+              changed: result.changed,
+              characterId: result.characterId,
+              key: ENDPOINT_VARIABLE_V2,
+            }));
+          }
+          lastCharacterSyncError = '';
+          endpointPersistWarning = '';
+        } catch (error) {
+          endpointPersistWarning = `현재 캐릭터에는 서버 주소를 반영하지 못했습니다: ${errorText(error)} 캐릭터 채팅에서 대시보드를 다시 열면 자동으로 재시도합니다.`;
+          console.warn(LOG, 'character_endpoint.save_deferred', errorText(error));
+        }
+        renderDashboard();
+        if (state.health?.simple_live === true) void syncSimpleRoster('dashboard-open');
+        if (!botState.bots.length) await loadBotSelection();
+      }
     }
   };
 
@@ -4853,6 +4951,10 @@
       lastOutputSignalAt = 0;
       preSignalActiveIds.clear();
       dashboardOpen = false;
+      dashboardPollPaused = false;
+      endpointEditing = false;
+      endpointDraft = '';
+      endpointGeneration += 1;
       botSelectInteracting = false;
       dashboardRenderPending = false;
       lastDashboardHtml = '';

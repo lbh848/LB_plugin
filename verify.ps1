@@ -120,7 +120,7 @@ try {
 
 $backendPath = Join-Path $PSScriptRoot 'backend'
 if (Test-Path -LiteralPath $backendPath) {
-    throw '백엔드는 이 저장소에 포함하지 않습니다. E:\test3\comfyui_hooking_server에서 관리하십시오.'
+    throw '백엔드는 이 저장소에 포함하지 않습니다. F:\test3\comfyui_hooking_server에서 관리하십시오.'
 }
 
 # Run the complete plugin through its registered output hook and nativeFetch

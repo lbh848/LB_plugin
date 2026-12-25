@@ -1,5 +1,14 @@
 # 개발 규칙과 주의점
 
+### v86 대시보드 만료 주소 폴링 일시 중지 및 입력 보호
+
+만료된 랜덤 터널 주소가 저장된 채 대시보드를 열면 `poll()`이 2초(`discoveryPollMs`)마다 무한 재시도하고, 병렬로 실행된 `loadBotSelection()`·`inspectActiveModuleVersion()`·`checkImageEndpoint()`가 `renderDashboard(true)`로 입력칸 포커스를 빼앗았으며, 입력칸을 비우면 `endpointDraft || baseEndpoint`가 이전 주소를 복원했습니다. `lightboard_illust_status.js` v86은 다음 불변 조건을 유지합니다.
+
+1. **오프라인·편집 중 폴링 및 중계 재시도 중지**: `dashboardOpen && (dashboardPollPaused || isEndpointInputActive())`이면 `shouldContinuePolling()`은 `false`를 반환합니다. 대시보드에서 `poll()` 실패 시(`!watchSawActive` 또는 일시 실패 유예 횟수 초과) `dashboardPollPaused = true`로 전환하며, `공방 LLM 중계` 루프도 미연결·유휴 상태에서는 `waitLlmRelayUntilWake()`로 타이머 없이 대기합니다. 백그라운드 감시(`!dashboardOpen`)의 기존 동작과 `MAX_CONSECUTIVE_BACKGROUND_FAILURES` 규칙은 그대로 유지합니다.
+2. **주소 입력값·포커스 보존**: `endpointEditing` 중에는 `endpointDraft`가 빈 문자열이어도 `baseEndpoint`로 되돌리지 않습니다. 대시보드 자동 조회(`openDashboard`·`저장 및 연결 확인`·`새로고침`)는 `forceRender: false` / `renderDashboard()`로 호출해 `#lb-v42-endpoint` 입력 중 `document.body.innerHTML`을 강제로 교체하지 않습니다. 수동 확인 버튼(`모듈 버전 다시 확인`, `최근 전송 주소 확인`)은 기존처럼 `forceRender: true`를 사용합니다.
+3. **주소 세대 격리(`endpointGeneration` · `activePollId`)**: `fetchJson()`·`getCompatibleHealth()`·`poll()`·`loadBotSelection()`은 호출 시점의 `targetEndpoint`와 `endpointGeneration`을 캡처해, 만료 주소 요청이 지연 실패하더라도 새 주소로 저장된 상태나 오류 로그를 덮어쓰지 않습니다.
+4. **온라인 확인 후 후속 동기화**: `openDashboard()`는 `poll()`이 `state.online`으로 성공한 뒤에만 `persistEndpointForCurrentCharacter()`·`syncSimpleRoster()`·`loadBotSelection()`을 수행해, 만료 주소 진입 시 불필요한 `/bots` 요청과 `dbWrite` 권한 팝업이 새 주소 입력을 막지 않게 합니다.
+
 ### v85 / soya-v80 컷 마커 파싱 보강 (사고 블록·미닫힘 오프너·변형 괄호)
 
 LLM이 `<Thoughts>` 등 사고 블록의 개요에 `` `«soya_cut»` ``처럼 닫히지 않은 여는 토큰을 언급하면, `soya-v79`의 단순 `findSimpleCutSpan`이 사고 블록 내부의 `«soya_cut»`부터 본문 첫 실제 컷의 `«/soya_cut»`까지를 하나의 구간으로 묶어 `editDisplay`·`stripContext`·`editRequest`·`filterDisplayContextMapped`에서 `</Thoughts>`와 응답 헤더·초반 문단을 삭제하고 잔여 `-->`를 남겼으며, `extractSimpleCutsForOutput`에서는 `insideThinking(blockStart)` 분기로 첫 컷 전체가 누락되어 실시간 `simple-cut`과 `cut0_signature`가 어긋났습니다.

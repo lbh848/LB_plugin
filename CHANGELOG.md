@@ -1,5 +1,15 @@
 # Changelog
 
+## v86
+
+- 만료된 Cloudflare 랜덤 터널 주소가 저장된 상태에서 대시보드를 열었을 때 2초 간격으로 연결 실패가 반복되고 새 주소 입력 중 포커스·입력값이 덮어씌워지던 문제를 수정했습니다.
+  - **오프라인·편집 중 자동 폴링 일시 중지(`dashboardPollPaused` · `isEndpointInputActive`)**: 대시보드에서 연결 확인이 실패하면(활성 세션 추적 중에는 일시 실패 유예 횟수 초과 시) 자동 재시도를 즉시 일시 중지하고 **`연결 오류`** 박스에 재시도 방법을 안내합니다. **`서버 HTTPS 주소`** 입력칸에 포커스가 있거나 주소를 편집 중일 때도 상태 폴링을 중단하며, **`저장 및 연결 확인`**, **`새로고침`**, **`수동 감시 (10분)`**, 또는 대시보드 닫기 시 다시 활성화됩니다.
+  - **입력값 보존 및 강제 리렌더링 차단**: 주소 편집 중에는 입력칸을 전부 비워도(`""`) 만료된 옛 주소가 되살아나지 않도록 `endpointEditing` 상태를 우선하며, 유효성 검사 실패 시에도 입력 중인 값을 유지합니다. `openDashboard()`·`저장 및 연결 확인`·`새로고침`에서 비동기로 실행되는 `loadBotSelection()`, `inspectActiveModuleVersion()`, `checkImageEndpoint()`가 입력칸 포커스를 빼앗지 않도록 비강제 렌더링(`renderDashboard()` / `forceRender: false`)으로 변경했습니다.
+  - **주소 교체 경합 방지(`endpointGeneration` · `activePollId`)**: `fetchJson()`·`getCompatibleHealth()`·`poll()`·`loadBotSelection()`이 호출 시점의 주소 스냅샷과 세대를 확인하도록 보강해, 이전 만료 주소 요청이 타임아웃으로 뒤늦게 끝나더라도 새 주소 상태나 로그를 덮어쓰지 않고 즉시 새 주소 확인이 가능하게 했습니다.
+  - **오프라인 후속 요청 및 캐릭터 반영 지연**: `openDashboard()`가 연결 확인 전에 캐릭터 변수 쓰기(`persistEndpointForCurrentCharacter`)를 먼저 호출하지 않고, `poll()`이 온라인으로 성공했을 때만 캐릭터 주소 반영·`syncSimpleRoster`·`loadBotSelection`을 실행하도록 변경했습니다. **`저장 및 연결 확인`**과 **`새로고침`**에서도 오프라인이면 추가 `/bots` 요청을 생략합니다.
+  - **대시보드 `공방 LLM 중계` 대기**: 대시보드가 열려 있고 연결 실패로 폴링이 일시 중지되었거나 주소를 편집 중일 때 미연결 상태(`!connected`, 활성 작업 0건)의 중계 재시도를 잠시 대기시켜 불필요한 반복 `nativeFetch` 실패를 막습니다.
+- 모듈은 변경하지 않았습니다(`soya-v80` 유지).
+
 ## v85 / soya-v80
 
 - `<Thoughts>`·`<think>` 등 사고 블록 내부나 본문·백틱 인용 안에 닫히지 않은 `«soya_cut»` 언급(예: ``- Integrate 10–20 `«soya_cut»` markers``)이 포함될 때 첫 번째 실제 컷(`<!-- «soya_cut» ... «/soya_cut» -->`)의 닫는 태그까지 통째로 매칭되어 `</Thoughts>`·응답 헤더·초반 문단이 사라지고, 첫 컷 누락·잔여 `-->` 노출·실시간 `cut0_signature` 불일치가 발생하던 문제를 수정했습니다.
