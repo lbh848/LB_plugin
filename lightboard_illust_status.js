@@ -1,7 +1,7 @@
 //@name lightboard-illust-status-v42
-//@display-name soya comfy manager plugin v88
+//@display-name soya comfy manager plugin v89
 //@api 3.0
-//@version 88
+//@version 89
 //@author soya
 //@update-url https://raw.githubusercontent.com/lbh848/LB_plugin/main/lightboard_illust_status.js
 //@link https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh SOYA 삽화 모듈 다운로드
@@ -234,7 +234,7 @@
   const COMPLETION_CONFIRM_POLLS = 3;
   const COMPLETION_DISPLAY_MS = 8000;
   const CHARACTER_SYNC_DEBOUNCE_MS = 500;
-  const PLUGIN_VERSION = '88';
+  const PLUGIN_VERSION = '89';
   const REQUIRED_MODULE_VERSION = 80;
   const REQUIRED_MODULE_LABEL = `soya-v${REQUIRED_MODULE_VERSION}`;
   const MODULE_DOWNLOAD_URL = 'https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh';
@@ -1061,12 +1061,27 @@
       ...result('server', code, title, cause, steps), reachUnknown: true,
     });
     const retryStep = '「새로고침」을 눌러 다시 확인하세요.';
+    // Comfy공방 runs only one of the two addresses at a time.
+    const issueStep = '주소가 없으면 「주소 발급」을 누르세요. 고정 주소가 연결되어 있으면 그 「연결 종료」를 먼저 눌러야 합니다.';
     const currentAddressSteps = [
-      'Comfy공방에서 삽화 → 외부 연결 → 랜덤 주소를 열어 현재 주소를 복사하세요. 주소가 없으면 「주소 발급」을 누르세요.',
+      `Comfy공방에서 삽화 → 외부 연결 → 랜덤 주소를 열어 현재 주소를 복사하세요. ${issueStep}`,
       '주소가 그대로이거나 계속 실패하면 「재발급」을 누른 뒤 새 주소를 복사하세요.',
-      '복사한 주소를 위 「서버 HTTPS 주소」에 붙여넣고 「저장 및 연결 확인」을 누르세요.',
-      `같은 주소를 ${RISU_IMAGE_SETTING_PATH}에도 붙여넣으세요.`,
+      `복사한 주소를 위 「서버 HTTPS 주소」와 ${RISU_IMAGE_SETTING_PATH}에 붙여넣고 「저장 및 연결 확인」을 누르세요.`,
     ];
+    // A new address without a DNS record fails exactly like an expired one, and reissuing restarts the wait.
+    const unresolvedRandomTitle = '랜덤 주소에 연결하지 못했습니다';
+    const unresolvedRandomCause = '방금 발급한 주소라면 아직 인터넷에 등록되는 중일 수 있고, 예전에 발급한 주소라면 만료되었거나 터널이 꺼져 있을 수 있습니다.';
+    const unresolvedRandomSteps = [
+      '방금 발급한 주소라면 「재발급」을 누르지 말고 몇 분 기다린 뒤 「새로고침」을 누르세요. 재발급하면 주소가 또 바뀌어 처음부터 다시 기다려야 합니다.',
+      `Comfy공방의 삽화 → 외부 연결 → 랜덤 주소에 표시된 현재 주소가 위 「서버 HTTPS 주소」와 같은지 확인하세요. ${issueStep}`,
+      `주소가 다르면 현재 주소를 위 「서버 HTTPS 주소」와 ${RISU_IMAGE_SETTING_PATH}에 붙여넣고 「저장 및 연결 확인」을 누르세요.`,
+      '10분쯤 지나도 계속 실패할 때만 「재발급」을 누르고, 새 주소를 위 두 곳에 다시 붙여넣으세요.',
+    ];
+    const tailscaleHostSteps = [
+      'Comfy공방이 실행 중이고 삽화 → 외부 연결 → 고정 주소가 발급된 상태인지 확인하세요.',
+      'Comfy공방 PC에서 Tailscale이 켜져 있고 로그인되어 있는지 확인하세요.',
+    ];
+    const switchToRandomStep = `웹 버전 Risu에서 계속 실패하면 랜덤 주소로 바꿔 보세요. 고정 주소가 연결되어 있으면 「연결 종료」를 먼저 누른 뒤 랜덤 주소에서 「주소 발급」을 누르세요. 새 주소는 위 「서버 HTTPS 주소」와 ${RISU_IMAGE_SETTING_PATH}에 모두 입력해야 합니다.`;
     let reachSteps = [
       'Comfy공방이 실행 중인지 확인하세요.',
       '이 주소를 연결하는 터널 프로그램이 실행 중인지 확인하세요.',
@@ -1077,11 +1092,10 @@
       reachSteps = ['Comfy공방이 실행 중인지 확인하세요.', ...currentAddressSteps];
     } else if (type === 'tailscale') {
       reachSteps = [
-        'Comfy공방이 실행 중이고 삽화 → 외부 연결 → 고정 주소가 발급된 상태인지 확인하세요.',
-        'Comfy공방 PC에서 Tailscale이 켜져 있고 로그인되어 있는지 확인하세요.',
+        ...tailscaleHostSteps,
         '지금 Risu를 여는 기기를 Comfy공방 PC와 같은 Tailscale 네트워크에 연결하세요. Risu를 직접 설치한 서버에서 쓰고 있다면 그 서버도 연결하세요.',
-        '웹 버전 Risu에서 계속 실패하면 고정 주소 대신 랜덤 주소를 사용해 보세요.',
         retryStep,
+        switchToRandomStep,
       ];
     }
     const wrongAddressSteps = [
@@ -1140,14 +1154,18 @@
     if (info.relayConnectFailed) {
       const relayCause = 'Risu 중계 서버가 입력한 주소에 연결하지 못했습니다.';
       if (type === 'random') {
-        return result('reach', 'relay_connect', '랜덤 주소가 연결되지 않습니다',
-          `${relayCause} 랜덤 주소가 만료되었거나 터널이 꺼져 있을 가능성이 큽니다. Risu 서버의 인터넷 연결이나 DNS 문제일 수도 있습니다.`,
-          currentAddressSteps);
+        return result('reach', 'relay_connect', unresolvedRandomTitle,
+          `${relayCause} ${unresolvedRandomCause} Risu 서버의 인터넷 연결이나 DNS 문제일 수도 있습니다.`,
+          unresolvedRandomSteps);
       }
       if (type === 'tailscale') {
         return result('reach', 'relay_connect', '주소에 접속하지 못했습니다',
-          `${relayCause} 지금 Risu를 여는 기기(또는 Risu를 직접 설치한 서버)가 같은 Tailscale 네트워크에 없거나 Comfy공방 PC가 꺼져 있을 가능성이 큽니다.`,
-          reachSteps);
+          `${relayCause} Risu를 직접 설치한 서버가 Comfy공방 PC와 같은 Tailscale 네트워크에 연결되어 있지 않을 가능성이 큽니다. Comfy공방 PC나 고정 주소가 꺼져 있을 수도 있습니다.`, [
+            'Risu를 직접 설치한 서버에서 Tailscale이 켜져 있고 Comfy공방 PC와 같은 네트워크에 연결되어 있는지 확인하세요.',
+            ...tailscaleHostSteps,
+            retryStep,
+            switchToRandomStep,
+          ]);
       }
       return result('reach', 'relay_connect', '주소에 접속하지 못했습니다',
         `${relayCause} 주소에 오타가 있거나 도메인(DNS) 또는 터널에 문제가 있을 가능성이 큽니다. Risu 서버의 인터넷 연결 문제일 수도 있습니다.`, [
@@ -1157,10 +1175,13 @@
         ]);
     }
     if (info.kind === 'network') {
-      let cause = '주소 이름(DNS), 보안 연결(TLS), 인터넷 연결 또는 터널에 문제가 있을 가능성이 큽니다.';
       if (type === 'random') {
-        cause = '랜덤 주소가 만료되었거나 터널이 꺼져 있을 가능성이 큽니다. 인터넷 연결이나 Risu 서버 쪽 문제일 수도 있습니다.';
-      } else if (type === 'tailscale') {
+        return result('reach', 'network', unresolvedRandomTitle,
+          `${unresolvedRandomCause} 인터넷 연결이나 Risu 서버 쪽 문제일 수도 있습니다.`,
+          unresolvedRandomSteps);
+      }
+      let cause = '주소 이름(DNS), 보안 연결(TLS), 인터넷 연결 또는 터널에 문제가 있을 가능성이 큽니다.';
+      if (type === 'tailscale') {
         cause = '지금 Risu를 여는 기기(또는 Risu를 직접 설치한 서버)가 같은 Tailscale 네트워크에 없거나 Comfy공방 PC가 꺼져 있을 가능성이 큽니다.';
       }
       return result('reach', 'network', '주소에 접속하지 못했습니다', cause, reachSteps);
@@ -4749,7 +4770,7 @@
           <div class="topbar-inner">
             <div class="title-group">
               <div class="title-row">
-                <h1>soya comfy manager v88</h1>
+                <h1>soya comfy manager v89</h1>
                 <span class="status-badge ${connectionTone}"><span class="dot"></span>${escapeHtml(connectionLabel)}</span>
               </div>
               <div class="sub">삽화 서버 연결 · 주소 비교 · 진행 상태 · LLM 중계</div>
@@ -4786,7 +4807,7 @@
               <div class="divider"></div>
               <div class="field">
                 <label class="field-label" for="lb-v42-bot-select">백엔드 활성 봇</label>
-                <select id="lb-v42-bot-select" ${!configured || botState.loading || botState.saving ? 'disabled' : ''}>${botOptions}</select>
+                <select id="lb-v42-bot-select" ${!configured || !state.online || botState.loading || botState.saving ? 'disabled' : ''}>${botOptions}</select>
                 <small class="field-help">${!configured ? '서버 주소를 먼저 저장하세요.' : botState.loading ? '백엔드 봇 목록을 불러오는 중입니다.' : botState.saving ? '활성 봇을 저장하는 중입니다.' : !state.online ? '서버에 연결되면 봇 목록을 불러와 선택할 수 있습니다.' : botState.error && !botState.bots.length ? '봇 목록을 확인할 수 없습니다.' : `${botState.bots.length}개 봇 · 선택 즉시 백엔드에 저장됩니다.`}</small>
               </div>
               ${botState.error ? `<div class="alert warn"><span>${escapeHtml(botState.error)}</span></div>` : ''}
@@ -5009,7 +5030,8 @@
     });
     const botSelectEl = document.getElementById('lb-v42-bot-select');
     if (botSelectEl) {
-      const markBotInteracting = () => { botSelectInteracting = true; };
+      // A disabled select can receive pointerdown but never blur, which would hold back every later render.
+      const markBotInteracting = () => { if (!botSelectEl.disabled) botSelectInteracting = true; };
       botSelectEl.addEventListener('pointerdown', markBotInteracting);
       botSelectEl.addEventListener('mousedown', markBotInteracting);
       botSelectEl.addEventListener('focus', markBotInteracting);
@@ -5450,6 +5472,8 @@
         if (myPollId !== activePollId || myEndpointGen !== endpointGeneration) return;
       }
       consecutivePollFailures += 1;
+      // The connection diagnosis replaces an older bot list notice.
+      if (!healthRequested && botState.error) botState = { ...botState, error: '' };
       const errMsg = errorText(failure);
       recordConnectionCheck({
         manual,
