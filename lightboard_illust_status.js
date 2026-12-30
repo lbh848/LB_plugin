@@ -1,7 +1,7 @@
 //@name lightboard-illust-status-v42
-//@display-name soya comfy manager plugin v86
+//@display-name soya comfy manager plugin v88
 //@api 3.0
-//@version 86
+//@version 88
 //@author soya
 //@update-url https://raw.githubusercontent.com/lbh848/LB_plugin/main/lightboard_illust_status.js
 //@link https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh SOYA 삽화 모듈 다운로드
@@ -78,6 +78,16 @@
   const LOOKUP_KEY_LENGTH = 24;
   const SLOT_MEDIA_QUERY_LENGTH = '?m=1'.length;
   const MAX_EXACT_SLOT_COUNT = 65;
+  const REQUIRED_SERVER_FEATURES = [
+    { label: '이미지 목록 조회', supported: (health) => health?.short_slot_manifest === true },
+    { label: '이미지 조회 주소 규격', supported: (health) => safeNumber(health?.lookup_key_length) === LOOKUP_KEY_LENGTH },
+    { label: '이미지 목록 크기 규격', supported: (health) => safeNumber(health?.max_slot_manifest_count) === MAX_EXACT_SLOT_COUNT },
+    { label: '활성 봇 선택', supported: (health) => health?.bot_selection === true },
+    { label: '편하게 수정', supported: (health) => health?.easy_edit === true },
+    { label: '애니메이션 이미지 구분', supported: (health) => health?.slot_animation_metadata === true },
+    { label: '에셋 표시', supported: (health) => health?.asset_display_metadata === true },
+    { label: '에셋만 리롤', supported: (health) => health?.asset_reroll === true },
+  ];
   const ACTION_BUTTON_SELECTORS = [
     'button[risu-btn^="lb-xnai-regenerate-all/"]',
     'button[risu-btn^="lb-xnai-draw-generate/"]',
@@ -200,10 +210,31 @@
   let lastSynchronizedCharacterIndex = '';
   let lastCharacterSyncError = '';
   const HEALTH_CACHE_MS = 5 * 60 * 1000;
+  const PENDING_RENDER_DELAY_MS = 50;
+  const HEALTH_PATH = '/api/illustration_context/bridge/health';
+  const REQUIRED_BRIDGE_VERSION = 10;
+  const FETCH_TIMEOUT_MS = 10000;
+  const FAILED_BODY_LIMIT_CHARS = 16384;
+  const FAILED_BODY_TIMEOUT_MS = 3000;
+  const HTML_RESPONSE_RE = /^<!doctype\s+html|^<html[\s>]/i;
+  // Risu's own server refuses to relay a request with these errors before contacting the address.
+  const RISU_AUTH_ERROR_RE = /^(?:No auth header|Token Expired|Unknown Public Key|Unsupported Algorithm|Invalid Signature|Password incorrect)$/i;
+  const RISU_LOGIN_STEPS = [
+    'Risu 페이지를 새로고침하고, 로그인 화면이 나오면 다시 로그인하세요.',
+    '이 화면을 다시 열고 「새로고침」을 누르세요.',
+  ];
+  const RISU_IMAGE_SETTING_PATH = 'Risu 설정 → 기타 봇 → 이미지 생성 → ComfyUI 요청 URL';
+  const CONNECTION_STAGES = [
+    { id: 'address', label: '주소 형식' },
+    { id: 'reach', label: '외부 주소 응답' },
+    { id: 'server', label: 'Comfy공방 서버 응답' },
+    { id: 'version', label: '서버 기능 버전' },
+    { id: 'data', label: '세션·봇 목록 조회' },
+  ];
   const COMPLETION_CONFIRM_POLLS = 3;
   const COMPLETION_DISPLAY_MS = 8000;
   const CHARACTER_SYNC_DEBOUNCE_MS = 500;
-  const PLUGIN_VERSION = '86';
+  const PLUGIN_VERSION = '88';
   const REQUIRED_MODULE_VERSION = 80;
   const REQUIRED_MODULE_LABEL = `soya-v${REQUIRED_MODULE_VERSION}`;
   const MODULE_DOWNLOAD_URL = 'https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh';
@@ -249,10 +280,14 @@
   let activeDashboardTab = 'main';
   let lastDashboardHtml = '';
   let dashboardRenderPending = false;
+  let dashboardPointerDown = false;
   let botSelectInteracting = false;
   let fetchLogPermissionGranted = false;
   let copyFeedback = '';
   let copyFeedbackTimer = null;
+  let connectionCopyFeedback = '';
+  let connectionCopyFeedbackTimer = null;
+  let connectionDetailOpen = false;
   let moduleLinkCopyFeedback = '';
   let moduleLinkCopyFeedbackTimer = null;
   let moduleLinkModalEl = null;
@@ -295,6 +330,15 @@
     llmRelayEnabled: false,
     yumiTranslatorCompat: false,
     knownModels: [],
+  };
+  let connectionCheck = {
+    running: false,
+    phase: '',
+    source: '',
+    endpoint: '',
+    checkedAt: 0,
+    responseMs: null,
+    diagnosis: null,
   };
   let state = {
     online: false,
@@ -538,32 +582,152 @@
     }, delay);
   };
 
+  const createConnectionError = (message, connection) => (
+    Object.assign(new Error(message), { connection: connection || null })
+  );
+
+  const parseJsonOrNull = (text) => {
+    try { return JSON.parse(text); } catch (_) { return null; }
+  };
+
+  // A name cut in half no longer matches the address mask, so drop the last partial word.
+  const limitBodyText = (text, complete = true) => (
+    complete && text.length <= FAILED_BODY_LIMIT_CHARS
+      ? text
+      : text.slice(0, FAILED_BODY_LIMIT_CHARS)
+        .replace(/[^\s"'<>]*$/, (word) => (/^\d*$/.test(word) ? word : ''))
+  );
+
+  const readFailedResponseBody = async (response) => {
+    let text = '';
+    let payload = null;
+    let reader = null;
+    let timeoutId = null;
+    let complete = false;
+    const read = async () => {
+      if (typeof TextDecoder === 'function' && typeof response?.body?.getReader === 'function') {
+        reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        while (text.length < FAILED_BODY_LIMIT_CHARS) {
+          const { done, value } = await reader.read();
+          if (done) {
+            complete = true;
+            break;
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+      } else if (typeof response?.text === 'function') {
+        text = String(await response.text() || '');
+        complete = true;
+      } else if (typeof response?.json === 'function') {
+        payload = await response.json();
+      }
+    };
+    try {
+      await Promise.race([
+        read().catch(() => {}),
+        new Promise((resolve) => { timeoutId = setTimeout(resolve, FAILED_BODY_TIMEOUT_MS); }),
+      ]);
+    } finally {
+      clearTimeout(timeoutId);
+      if (reader) {
+        try { void reader.cancel().catch(() => {}); } catch (_) {}
+      }
+    }
+    payload = payload ?? parseJsonOrNull(text);
+    // Text that parses as JSON arrived whole even if the stream never ended.
+    return { text: limitBodyText(text, complete || payload !== null), payload };
+  };
+
+  const describeConnectionResponse = (response, text, payload, endpoint) => {
+    const mask = (value) => maskConnectionText(value, endpoint);
+    const header = (name) => {
+      try {
+        return mask(String(response?.headers?.get?.(name) || '').replace(/[^\x20-\x7e]/g, '')).slice(0, 80);
+      } catch (_) {
+        return '';
+      }
+    };
+    const trimmed = String(text || '').trim();
+    const plain = trimmed.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+    const statusNumber = Number(response?.status);
+    const status = Number.isFinite(statusNumber) && statusNumber > 0 ? statusNumber : null;
+    const isHtml = HTML_RESPONSE_RE.test(trimmed) || /text\/html/i.test(header('content-type'));
+    const title = (trimmed.match(/<title[^>]*>([^<]{1,120})<\/title>/i)?.[1] || '').trim();
+    const codeMatch = status === null || status < 400
+      ? null
+      : plain.match(/\berror(?:\s+code)?\s*:?\s*(1\d{3})\b/i)
+        || plain.match(/"error_code"\s*:\s*"?(1\d{3})\b/i);
+    return {
+      status,
+      cloudflareCode: codeMatch ? codeMatch[1] : '',
+      cfRay: header('cf-ray'),
+      isHtml,
+      loginPage: isHtml && /log\s?in|sign\s?in|로그인|cloudflare access|authenti|authoriz/i.test(title),
+      // Risu's Node proxy reports its own connection failure as Express's plain "Error" page,
+      // PocketRisu's as exactly {"error":"fetch failed"}.
+      relayConnectFailed: status === 500 && ((isHtml && title === 'Error')
+        || (typeof payload?.error === 'string' && Object.keys(payload).length === 1
+          && payload.error.trim().toLowerCase() === 'fetch failed')),
+      serverError: typeof payload?.error === 'string' ? payload.error.slice(0, 300) : '',
+      summary: summarizeResponseText(trimmed || (payload ? JSON.stringify(payload) : ''), 'HTML 응답', mask),
+    };
+  };
+
   const fetchJson = async (pathname, options = {}) => {
     const method = String(options.method || 'GET').toUpperCase();
     const targetEndpoint = String(options.endpoint || baseEndpoint || '');
     const requestOptions = {
       method,
       networkRoute: 'local_network',
-      requestTimeoutMs: 10000,
+      requestTimeoutMs: FETCH_TIMEOUT_MS,
       logFetch: false,
     };
     if (options.body !== undefined) {
       requestOptions.headers = { 'Content-Type': 'application/json' };
       requestOptions.body = JSON.stringify(options.body);
     }
-    const response = await Risuai.nativeFetch(`${targetEndpoint}${pathname}`, {
-      ...requestOptions,
+    const startedAt = Date.now();
+    const connectionInfo = (kind, details) => ({
+      kind, pathname, elapsedMs: Date.now() - startedAt, ...details,
     });
-    if (!response?.ok) {
-      let detail = '';
-      try {
-        const payload = await response.json();
-        detail = String(payload?.error || '');
-      } catch (_) {}
-      throw new Error(detail || `${pathname} HTTP ${response?.status ?? 'unknown'}`);
+    const networkError = (error) => createConnectionError(
+      errorText(error),
+      connectionInfo('network', {
+        message: maskConnectionText(error?.message || error, targetEndpoint).replace(/\s+/g, ' ').slice(0, 300),
+      }),
+    );
+    let response;
+    try {
+      response = await Risuai.nativeFetch(`${targetEndpoint}${pathname}`, {
+        ...requestOptions,
+      });
+    } catch (error) {
+      throw networkError(error);
     }
-    const value = await response.json();
-    if (!value || typeof value !== 'object') throw new Error(`${pathname} returned invalid JSON`);
+    if (!response?.ok) {
+      const connection = connectionInfo('http');
+      const { text, payload } = await readFailedResponseBody(response);
+      throw createConnectionError(
+        String(payload?.error || '') || `${pathname} HTTP ${response?.status ?? 'unknown'}`,
+        { ...connection, ...describeConnectionResponse(response, text, payload, targetEndpoint) },
+      );
+    }
+    let text = '';
+    let value = null;
+    if (typeof response.text === 'function') {
+      try { text = await response.text(); }
+      catch (error) { throw networkError(error); }
+      value = parseJsonOrNull(text);
+    } else {
+      try { value = await response.json(); } catch (_) {}
+    }
+    if (!value || typeof value !== 'object') {
+      throw createConnectionError(`${pathname} returned invalid JSON`, connectionInfo(
+        'invalid_json',
+        describeConnectionResponse(response, limitBodyText(text), value, targetEndpoint),
+      ));
+    }
     return value;
   };
 
@@ -610,45 +774,42 @@
     return '';
   };
 
+  const summarizeResponseText = (rawText, untitledHtmlLabel, mask = (value) => value) => {
+    const shorten = (value) => mask(value.replace(/[\r\n\t]+/g, ' ').trim()).slice(0, 180);
+    let text = String(rawText || '').trim();
+    if (!text) return '';
+    const parsed = parseJsonOrNull(text);
+    if (typeof parsed === 'string') {
+      text = parsed.trim();
+    } else if (parsed && typeof parsed === 'object') {
+      const detail = parsed.error || parsed.detail || parsed.message;
+      if (typeof detail === 'string' && detail.trim()) {
+        return shorten(detail);
+      }
+      if (detail && typeof detail === 'object' && typeof detail.message === 'string') {
+        return shorten(detail.message);
+      }
+    }
+    if (HTML_RESPONSE_RE.test(text)) {
+      const titleMatch = text.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
+      const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+      return title ? `HTML 응답 (${mask(title)})` : untitledHtmlLabel;
+    }
+    return shorten(text);
+  };
+
   const summarizeImageEndpointResponse = (rawResponse, httpStatus, rawError = '') => {
     if (httpStatus !== null && httpStatus >= 200 && httpStatus < 300) return '';
     if (rawResponse !== null && rawResponse !== undefined) {
       let text = '';
       if (typeof rawResponse === 'string') {
-        text = rawResponse.trim();
+        text = rawResponse;
       } else {
-        try { text = JSON.stringify(rawResponse).trim(); }
-        catch (_) { text = String(rawResponse).trim(); }
+        try { text = JSON.stringify(rawResponse); }
+        catch (_) { text = String(rawResponse); }
       }
-      if (text) {
-        let parsed = null;
-        try {
-          parsed = JSON.parse(text);
-        } catch (_) {
-          parsed = null;
-        }
-        if (typeof parsed === 'string') {
-          text = parsed.trim();
-        } else if (parsed && typeof parsed === 'object') {
-          const detail = parsed.error || parsed.detail || parsed.message;
-          if (typeof detail === 'string' && detail.trim()) {
-            return detail.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 180);
-          }
-          if (detail && typeof detail === 'object' && typeof detail.message === 'string') {
-            return detail.message.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 180);
-          }
-        }
-        if (text) {
-          if (/^<!doctype\s+html|^<html[\s>]/i.test(text)) {
-            const titleMatch = text.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
-            const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
-            return title
-              ? `HTML 응답 (${title})`
-              : 'HTML 응답 (만료된 터널 또는 잘못된 주소 가능)';
-          }
-          return text.replace(/[\r\n\t]+/g, ' ').slice(0, 180);
-        }
-      }
+      const summary = summarizeResponseText(text, 'HTML 응답 (만료된 터널 또는 잘못된 주소 가능)');
+      if (summary) return summary;
     }
     if (rawError) return errorText(rawError).slice(0, 180);
     return '';
@@ -808,6 +969,333 @@
     renderDashboard(forceRender);
   };
 
+  const describeEndpointAddress = (endpoint) => {
+    let host = '';
+    try { host = new URL(endpoint).hostname.toLowerCase(); } catch (_) {}
+    const labels = host.split('.');
+    let type = 'custom';
+    let typeLabel = '직접 연결한 도메인';
+    let suffix = labels.length > 1 ? `.${labels[labels.length - 1]}` : '';
+    if (/(^|\.)trycloudflare\.com$/.test(host)) {
+      type = 'random';
+      typeLabel = '랜덤 주소 (trycloudflare.com)';
+      suffix = '.trycloudflare.com';
+    } else if (/(^|\.)ts\.net$/.test(host)) {
+      type = 'tailscale';
+      typeLabel = '고정 주소 (Tailscale ts.net)';
+      suffix = '.ts.net';
+    } else if (/^[\d.]+$/.test(host) || host.startsWith('[') || host === 'localhost') {
+      typeLabel = 'IP 또는 내부 주소';
+      suffix = '';
+    }
+    const visible = labels[0].slice(0, Math.min(2, Math.floor(labels[0].length / 3)));
+    // Parent domains also identify a custom address, so mask those names as well.
+    const names = type === 'custom' && suffix
+      ? labels.slice(0, -1).map((_, index) => labels.slice(index).join('.'))
+      : [host].filter(Boolean);
+    return { names, type, typeLabel, maskedHost: host ? `${visible}***${suffix}` : '' };
+  };
+
+  // The server has no authentication, so shared diagnostics must never reveal its address.
+  const maskConnectionText = (value, endpoint) => {
+    const { names, maskedHost } = describeEndpointAddress(endpoint);
+    let text = String(value || '').replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/gi, '(주소)');
+    for (const name of names) {
+      text = text.replace(new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), maskedHost);
+    }
+    return text
+      .replace(/[a-z0-9-]+(?:\.[a-z0-9-]+)*(?=\.(?:trycloudflare\.com|ts\.net)\b)/gi, '***')
+      .replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, '(IP)')
+      .replace(/(?:[0-9a-f]{0,4}:){3,}[0-9a-f]{0,4}/gi, '(IP)');
+  };
+
+  const isConnectionTimeout = (info) => info?.kind === 'network'
+    && (/time[d]?[ -]?out|abort/i.test(info.message || '') || info.elapsedMs >= FETCH_TIMEOUT_MS - 500);
+
+  const isRisuAuthError = (info) => info?.status >= 400 && info.status < 500
+    && RISU_AUTH_ERROR_RE.test(info.serverError || '');
+
+  const diagnoseAddressFormat = (error) => {
+    const message = errorText(error);
+    return {
+      stage: 'address',
+      code: 'address_format',
+      title: '입력한 주소를 사용할 수 없습니다',
+      cause: /[가-힣]/.test(message) ? message : '주소 형식이 올바르지 않습니다.',
+      steps: [
+        'Comfy공방의 삽화 → 외부 연결에서 발급된 주소를 「복사」로 그대로 가져오세요.',
+        '위 「서버 HTTPS 주소」에 붙여넣고 「저장 및 연결 확인」을 누르세요.',
+      ],
+      info: {},
+    };
+  };
+
+  const diagnoseConnectionData = (failures) => {
+    const info = failures[0].error?.connection || {};
+    let reason = '서버 응답 형식이 예상과 다릅니다.';
+    if (isConnectionTimeout(info)) reason = '제한 시간 안에 응답이 오지 않았습니다.';
+    else if (info.kind === 'network' || info.relayConnectFailed) reason = '조회 도중 연결이 끊어졌습니다.';
+    else if (isRisuAuthError(info)) reason = 'Risu 서버가 로그인 정보를 확인하지 못해 조회 요청을 보내지 않았습니다.';
+    else if (info.status === 404) reason = '서버가 이 조회 기능을 지원하지 않을 가능성이 큽니다. (HTTP 404)';
+    else if (info.kind === 'http') reason = `조회 요청이 오류로 끝났습니다. (HTTP ${info.status ?? '알 수 없음'})`;
+    return {
+      stage: 'data',
+      code: `data_${failures.map((failure) => failure.id).join('_')}`,
+      title: `서버에는 연결되었지만 ${failures.map((failure) => failure.label).join('과 ')}을 불러오지 못했습니다`,
+      cause: `주소와 서버 연결은 정상입니다. ${reason}`,
+      steps: isRisuAuthError(info) ? RISU_LOGIN_STEPS : [
+        '잠시 후 「새로고침」을 눌러 다시 확인하세요.',
+        '계속 실패하면 Comfy공방을 최신 버전으로 업데이트하고 다시 시작하세요.',
+        '그래도 같으면 「진단 정보 복사」로 내용을 복사해 도움을 요청하세요.',
+      ],
+      info,
+    };
+  };
+
+  const diagnoseConnection = (error, endpoint) => {
+    const info = error?.connection || {};
+    const { type } = describeEndpointAddress(endpoint);
+    const result = (stage, code, title, cause, steps) => ({ stage, code, title, cause, steps, info });
+    // Risu's relay or a proxy in front of Risu may have answered, so the address itself stays unconfirmed.
+    const unknownResponder = (code, title, cause, steps) => ({
+      ...result('server', code, title, cause, steps), reachUnknown: true,
+    });
+    const retryStep = '「새로고침」을 눌러 다시 확인하세요.';
+    const currentAddressSteps = [
+      'Comfy공방에서 삽화 → 외부 연결 → 랜덤 주소를 열어 현재 주소를 복사하세요. 주소가 없으면 「주소 발급」을 누르세요.',
+      '주소가 그대로이거나 계속 실패하면 「재발급」을 누른 뒤 새 주소를 복사하세요.',
+      '복사한 주소를 위 「서버 HTTPS 주소」에 붙여넣고 「저장 및 연결 확인」을 누르세요.',
+      `같은 주소를 ${RISU_IMAGE_SETTING_PATH}에도 붙여넣으세요.`,
+    ];
+    let reachSteps = [
+      'Comfy공방이 실행 중인지 확인하세요.',
+      '이 주소를 연결하는 터널 프로그램이 실행 중인지 확인하세요.',
+      '터널이 Comfy공방의 외부 연결 포트(28202)를 가리키는지 확인하세요.',
+      retryStep,
+    ];
+    if (type === 'random') {
+      reachSteps = ['Comfy공방이 실행 중인지 확인하세요.', ...currentAddressSteps];
+    } else if (type === 'tailscale') {
+      reachSteps = [
+        'Comfy공방이 실행 중이고 삽화 → 외부 연결 → 고정 주소가 발급된 상태인지 확인하세요.',
+        'Comfy공방 PC에서 Tailscale이 켜져 있고 로그인되어 있는지 확인하세요.',
+        '지금 Risu를 여는 기기를 Comfy공방 PC와 같은 Tailscale 네트워크에 연결하세요. Risu를 직접 설치한 서버에서 쓰고 있다면 그 서버도 연결하세요.',
+        '웹 버전 Risu에서 계속 실패하면 고정 주소 대신 랜덤 주소를 사용해 보세요.',
+        retryStep,
+      ];
+    }
+    const wrongAddressSteps = [
+      '위 「서버 HTTPS 주소」가 Comfy공방의 삽화 → 외부 연결에서 발급된 주소와 같은지 확인하세요.',
+      ...(type === 'custom' ? ['직접 연결한 도메인이면 Comfy공방의 외부 연결 포트(28202)를 가리키는지 확인하세요.'] : []),
+      '주소가 맞다면 Comfy공방을 최신 버전으로 업데이트하고 다시 시작하세요.',
+      '「저장 및 연결 확인」을 다시 누르세요.',
+    ];
+
+    if (info.kind === 'incompatible') {
+      if (!info.recognized) {
+        return result('server', 'not_comfy', 'Comfy공방이 아닌 다른 서버가 응답했습니다',
+          '주소는 응답했지만 Comfy공방의 응답이 아닙니다. 다른 프로그램의 주소를 입력했을 가능성이 큽니다.',
+          wrongAddressSteps);
+      }
+      const features = info.missingFeatures.join(', ');
+      const versionCause = `주소와 서버 연결은 정상입니다. 서버 기능 버전은 ${info.serverVersion}이지만 다음 기능이 없거나 규격이 맞지 않습니다: ${features}.`;
+      const restartSteps = type === 'random'
+        ? [
+          '다시 시작하면 랜덤 주소가 바뀝니다. 삽화 → 외부 연결 → 랜덤 주소에서 새 주소를 복사하세요.',
+          `새 주소를 위 「서버 HTTPS 주소」와 ${RISU_IMAGE_SETTING_PATH}에 붙여넣고 「저장 및 연결 확인」을 누르세요.`,
+        ]
+        : ['다시 시작한 뒤 「새로고침」을 누르세요.'];
+      if (info.serverVersion >= REQUIRED_BRIDGE_VERSION && !features) {
+        return result('server', 'not_ready', 'Comfy공방이 정상 상태가 아니라고 응답했습니다',
+          '주소와 Comfy공방은 연결되었지만 서버가 아직 준비되지 않았을 가능성이 큽니다.',
+          ['잠시 후 「새로고침」을 누르세요.', '계속 실패하면 Comfy공방을 다시 시작하세요.', ...restartSteps]);
+      }
+      if (info.serverVersion > REQUIRED_BRIDGE_VERSION) {
+        return result('version', 'version_mismatch', '플러그인과 서버 버전이 서로 맞지 않습니다',
+          `${versionCause} 플러그인 기준 버전은 ${REQUIRED_BRIDGE_VERSION}이며, 플러그인이 오래되었을 가능성이 큽니다.`,
+          ['Risu의 플러그인 설정에서 이 플러그인을 업데이트하세요.', retryStep]);
+      }
+      return result('version', 'server_outdated', 'Comfy공방 업데이트가 필요합니다',
+        info.serverVersion >= REQUIRED_BRIDGE_VERSION
+          ? versionCause
+          : `주소와 서버 연결은 정상입니다. 서버 기능 버전은 ${info.serverVersion || '확인 불가'}이며, 이 플러그인에는 ${REQUIRED_BRIDGE_VERSION} 이상이 필요합니다.${features ? ` 부족하거나 맞지 않는 기능: ${features}.` : ''}`,
+        ['Comfy공방을 최신 버전으로 업데이트하세요.', 'Comfy공방을 완전히 종료한 뒤 다시 시작하세요.', ...restartSteps]);
+    }
+
+    if (isRisuAuthError(info)) {
+      return unknownResponder('risu_auth', 'Risu 로그인을 다시 확인해야 합니다',
+        'Risu 서버가 로그인 정보를 확인하지 못해 연결 요청을 보내지 않았고, 그래서 Comfy공방의 응답을 받지 못했습니다. 입력한 서버 주소의 문제가 아닐 가능성이 큽니다.',
+        RISU_LOGIN_STEPS);
+    }
+    const relayTimeout = info.status === 504 && /^Proxy request (?:timed out|aborted)/i.test(info.serverError || '');
+    if (relayTimeout || isConnectionTimeout(info)) {
+      return result('reach', 'timeout', '제한 시간 안에 응답이 없습니다',
+        `${relayTimeout ? 'Risu 중계 서버가 이 주소의 응답을 기다리다 중단했습니다.' : '주소에서 응답이 오지 않아 확인을 중단했습니다.'} 터널이나 Comfy공방이 멈췄거나 인터넷 연결이 느릴 가능성이 큽니다.`,
+        reachSteps);
+    }
+    if (info.kind === 'network' && /사설망 직접 호출 불가/.test(info.message || '')) {
+      return result('reach', 'local_blocked', '이 Risu에서는 내부망 주소에 연결할 수 없습니다',
+        '웹 버전 Risu는 내부망 주소에 직접 접속할 수 없습니다.', currentAddressSteps);
+    }
+    if (info.relayConnectFailed) {
+      const relayCause = 'Risu 중계 서버가 입력한 주소에 연결하지 못했습니다.';
+      if (type === 'random') {
+        return result('reach', 'relay_connect', '랜덤 주소가 연결되지 않습니다',
+          `${relayCause} 랜덤 주소가 만료되었거나 터널이 꺼져 있을 가능성이 큽니다. Risu 서버의 인터넷 연결이나 DNS 문제일 수도 있습니다.`,
+          currentAddressSteps);
+      }
+      if (type === 'tailscale') {
+        return result('reach', 'relay_connect', '주소에 접속하지 못했습니다',
+          `${relayCause} 지금 Risu를 여는 기기(또는 Risu를 직접 설치한 서버)가 같은 Tailscale 네트워크에 없거나 Comfy공방 PC가 꺼져 있을 가능성이 큽니다.`,
+          reachSteps);
+      }
+      return result('reach', 'relay_connect', '주소에 접속하지 못했습니다',
+        `${relayCause} 주소에 오타가 있거나 도메인(DNS) 또는 터널에 문제가 있을 가능성이 큽니다. Risu 서버의 인터넷 연결 문제일 수도 있습니다.`, [
+          '위 「서버 HTTPS 주소」에 오타가 없는지 확인하세요.',
+          '도메인을 사용한다면 DNS 설정이 터널을 가리키는지 확인하세요.',
+          ...reachSteps,
+        ]);
+    }
+    if (info.kind === 'network') {
+      let cause = '주소 이름(DNS), 보안 연결(TLS), 인터넷 연결 또는 터널에 문제가 있을 가능성이 큽니다.';
+      if (type === 'random') {
+        cause = '랜덤 주소가 만료되었거나 터널이 꺼져 있을 가능성이 큽니다. 인터넷 연결이나 Risu 서버 쪽 문제일 수도 있습니다.';
+      } else if (type === 'tailscale') {
+        cause = '지금 Risu를 여는 기기(또는 Risu를 직접 설치한 서버)가 같은 Tailscale 네트워크에 없거나 Comfy공방 PC가 꺼져 있을 가능성이 큽니다.';
+      }
+      return result('reach', 'network', '주소에 접속하지 못했습니다', cause, reachSteps);
+    }
+    if (info.status === 530 || info.cloudflareCode === '1033' || info.cloudflareCode === '1016') {
+      if (type === 'random') {
+        return result('reach', 'tunnel_down', '랜덤 주소가 연결되지 않습니다',
+          '랜덤 주소가 만료되었거나 터널이 꺼져 있을 가능성이 큽니다. 랜덤 주소는 새로 발급하거나 Comfy공방을 다시 시작하면 바뀝니다.',
+          currentAddressSteps);
+      }
+      return result('reach', 'tunnel_down', '주소가 Comfy공방까지 연결되지 않습니다',
+        info.cloudflareCode === '1016'
+          ? 'Cloudflare가 연결할 원본 서버를 찾지 못했습니다. 도메인의 DNS 또는 터널 설정이 잘못되었을 가능성이 큽니다.'
+          : '터널 또는 원본 서버에 연결할 수 없습니다. 터널 프로그램이나 Comfy공방이 꺼져 있을 가능성이 큽니다.',
+        reachSteps);
+    }
+    if (info.status === 503 && /외부 연결 서버를 종료/.test(info.serverError || '')) {
+      return result('server', 'shutting_down', 'Comfy공방이 종료되는 중입니다',
+        '주소는 연결되었지만 Comfy공방이 외부 연결을 종료하고 있다고 응답했습니다.',
+        ['Comfy공방이 완전히 종료된 뒤 다시 시작하세요.', ...(type === 'random' ? currentAddressSteps : [retryStep])]);
+    }
+    if (info.status === 503 && /삽화 서버에 연결할 수 없습니다/.test(info.serverError || '')) {
+      return result('server', 'worker_down', 'Comfy공방의 삽화 서버가 응답하지 않습니다',
+        '주소와 Comfy공방은 연결되었지만 내부 삽화 서버가 아직 시작 중이거나 멈췄을 가능성이 큽니다.', [
+          '잠시 기다린 뒤 「새로고침」을 누르세요.',
+          '계속 실패하면 Comfy공방을 다시 시작하세요.',
+          ...(type === 'random' ? currentAddressSteps : []),
+        ]);
+    }
+    if (info.status >= 502 && info.status <= 529) {
+      return unknownResponder('origin_down', 'Comfy공방까지 연결하지 못했습니다',
+        `Comfy공방이 꺼져 있거나 시작 중일 가능성이 큽니다. Risu 중계 서버 또는 Risu 앞의 프록시에서 생긴 일시 오류일 수도 있습니다. (HTTP ${info.status})`,
+        reachSteps);
+    }
+    if (info.status === 401 || info.status === 403 || (info.status >= 300 && info.status < 400) || info.loginPage) {
+      return unknownResponder('access_gate', '로그인 또는 접근 제한에 막혔습니다',
+        `입력한 주소나 Risu 서버 앞에 로그인 화면 또는 접근 제한이 있을 가능성이 큽니다. Risu 로그인이 만료되었을 수도 있습니다. (HTTP ${info.status})`, [
+          'Risu를 새로고침해 로그인 상태를 확인하세요.',
+          wrongAddressSteps[0],
+          ...(type === 'custom' ? ['직접 연결한 도메인에 로그인·접근 제한이 걸려 있으면 해제하세요.'] : []),
+          retryStep,
+        ]);
+    }
+    if (info.status === 404) {
+      return unknownResponder('not_found', 'Comfy공방의 연결 확인 기능을 찾지 못했습니다',
+        '다른 서버의 주소이거나 Comfy공방이 오래된 버전일 가능성이 큽니다. Risu 중계 서버의 오류일 수도 있습니다. (HTTP 404)', wrongAddressSteps);
+    }
+    if (info.kind === 'invalid_json') {
+      return unknownResponder('not_comfy', 'Comfy공방이 아닌 응답을 받았습니다',
+        `${info.isHtml ? '연결 확인 결과 대신 웹페이지가 돌아왔습니다' : '돌아온 응답을 읽을 수 없습니다'}. 다른 서버의 주소이거나 입력한 주소 또는 Risu 서버 앞에 안내·로그인 화면이 있을 가능성이 큽니다.`,
+        wrongAddressSteps);
+    }
+    return unknownResponder('http_error', 'Comfy공방까지 연결하지 못했습니다',
+      `연결 확인 요청이 오류로 끝났습니다. Comfy공방, 입력한 주소의 터널 또는 Risu 중계 서버의 일시 오류일 수 있습니다.${info.status ? ` (HTTP ${info.status})` : ''}`,
+      ['잠시 후 「새로고침」을 누르세요.', ...wrongAddressSteps]);
+  };
+
+  const beginConnectionCheck = (source) => {
+    connectionDetailOpen = false;
+    connectionCheck = {
+      running: true,
+      phase: 'health',
+      source,
+      endpoint: baseEndpoint,
+      checkedAt: 0,
+      responseMs: null,
+      diagnosis: null,
+    };
+    return connectionCheck;
+  };
+
+  const recordConnectionCheck = ({ manual, diagnosis, responseMs, healthRequested }) => {
+    const previous = connectionCheck;
+    if (!manual) {
+      if (previous.running) return;
+      // Repeated background results keep the first record so the open dashboard stays still.
+      const unchanged = previous.checkedAt > 0 && previous.endpoint === baseEndpoint
+        && previous.diagnosis?.code === diagnosis?.code
+        && previous.diagnosis?.info?.status === diagnosis?.info?.status;
+      if (unchanged && (diagnosis || !healthRequested)) return;
+    }
+    connectionCheck = {
+      running: false,
+      phase: '',
+      source: manual ? previous.source : 'auto',
+      endpoint: baseEndpoint,
+      checkedAt: Date.now(),
+      responseMs,
+      diagnosis,
+    };
+  };
+
+  const connectionStageStatuses = () => {
+    const { running, phase, diagnosis } = connectionCheck;
+    const currentId = running ? (phase === 'data' ? 'data' : 'reach') : diagnosis?.stage;
+    const currentIndex = CONNECTION_STAGES.findIndex((stage) => stage.id === currentId);
+    return CONNECTION_STAGES.map((stage, index) => {
+      if (diagnosis?.reachUnknown && stage.id === 'reach') return { ...stage, tone: '', text: '확인 안 함' };
+      if (currentIndex < 0 || index < currentIndex) return { ...stage, tone: 'ok', text: '통과' };
+      if (index > currentIndex) return { ...stage, tone: '', text: running ? '대기 중' : '확인 안 함' };
+      return running
+        ? { ...stage, tone: 'working', text: '확인 중' }
+        : { ...stage, tone: 'error', text: '실패' };
+    });
+  };
+
+  // The sv-SE locale prints local time as YYYY-MM-DD HH:mm:ss.
+  const formatConnectionTime = (timestamp) => new Date(timestamp).toLocaleString('sv-SE');
+
+  const buildConnectionReport = () => {
+    const { diagnosis, checkedAt, responseMs, endpoint } = connectionCheck;
+    const info = diagnosis?.info || {};
+    const address = describeEndpointAddress(endpoint);
+    const elapsedMs = info.elapsedMs ?? responseMs;
+    const failedStage = CONNECTION_STAGES.find((stage) => stage.id === diagnosis?.stage);
+    const lines = [
+      'soya comfy manager 연결 진단',
+      `플러그인 버전: v${PLUGIN_VERSION}`,
+      `확인 시각: ${formatConnectionTime(checkedAt)}`,
+      `결과: ${failedStage ? `${failedStage.label} 실패 (${diagnosis.title})` : '모두 통과'}`,
+      `단계: ${connectionStageStatuses().map((stage) => `${stage.label}=${stage.text}`).join(', ')}`,
+      `주소 종류: ${address.typeLabel}`,
+      address.maskedHost ? `주소: ${address.maskedHost}` : '',
+      Number.isFinite(elapsedMs) ? `소요 시간: ${elapsedMs}ms` : '',
+      info.pathname ? `요청: ${info.pathname}` : '',
+      info.status ? `HTTP 상태: ${info.status}` : '',
+      info.cloudflareCode ? `Cloudflare 코드: ${info.cloudflareCode}` : '',
+      info.cfRay ? `cf-ray (입력한 주소 또는 Risu 앞의 Cloudflare): ${info.cfRay}` : '',
+      info.serverVersion ? `서버 기능 버전: ${info.serverVersion}` : '',
+      info.missingFeatures?.length ? `부족하거나 맞지 않는 기능: ${info.missingFeatures.join(', ')}` : '',
+      info.summary || info.message ? `응답 요약: ${info.summary || info.message}` : '',
+    ];
+    return lines.filter(Boolean).map((line) => maskConnectionText(line, endpoint).slice(0, 300)).join('\n');
+  };
+
   const copyTextToClipboard = async (text) => {
     const value = String(text || '');
     if (!value) return false;
@@ -855,6 +1343,20 @@
         endpointInput.select();
       }
     }
+  };
+
+  const copyConnectionReport = async () => {
+    if (!connectionCheck.checkedAt) return;
+    const copied = await copyTextToClipboard(buildConnectionReport());
+    connectionCopyFeedback = copied ? '진단 정보 복사됨' : '복사 실패 · 아래 내용 직접 선택';
+    if (!copied) connectionDetailOpen = true;
+    if (connectionCopyFeedbackTimer !== null) clearTimeout(connectionCopyFeedbackTimer);
+    connectionCopyFeedbackTimer = setTimeout(() => {
+      connectionCopyFeedbackTimer = null;
+      connectionCopyFeedback = '';
+      renderDashboard();
+    }, 2500);
+    renderConnectionCheck();
   };
 
   const copyModuleDownloadUrl = async (customMessage = '') => {
@@ -2102,8 +2604,10 @@
     if (!settings.configured || !baseEndpoint) return false;
     let health = state.health;
     if (ensureHealth && !health) {
+      const healthGen = endpointGeneration;
       try {
         health = await getCompatibleHealth();
+        if (healthGen !== endpointGeneration) return false;
         state = { ...state, online: true, health };
       } catch (_) {
         return false;
@@ -3867,6 +4371,88 @@
     </section>`;
   };
 
+  const renderConnectionSection = (endpointValue) => {
+    const { running, checkedAt, responseMs, diagnosis, source, endpoint } = connectionCheck;
+    if (!running && !checkedAt) return '';
+    const stageRows = connectionStageStatuses().map((stage, index) => (
+      `<li class="check-row"><span>${index + 1}. ${escapeHtml(stage.label)}</span><span class="status-badge ${stage.tone}">${escapeHtml(stage.text)}</span></li>`
+    )).join('');
+    const summary = running
+      ? '연결을 확인하는 중입니다...'
+      : `확인 시각 ${formatConnectionTime(checkedAt)}${Number.isFinite(responseMs) ? ` · 응답 시간 ${responseMs}ms` : ''}`;
+    let diagnosisHtml = '';
+    if (diagnosis) {
+      const connected = diagnosis.stage === 'data';
+      let saveNote = '';
+      if (diagnosis.stage === 'address') {
+        saveNote = '주소가 저장되지 않았습니다.';
+      } else if (source === 'save') {
+        saveNote = connected
+          ? '주소는 저장되었고 서버에도 연결되었습니다.'
+          : diagnosis.stage === 'version'
+            ? '주소는 저장되었고 서버도 응답했지만, 버전이 맞지 않아 연결을 완료하지 못했습니다.'
+            : '주소는 저장되었지만 서버 연결에는 실패했습니다.';
+      }
+      const unsaved = diagnosis.stage !== 'address'
+        && String(endpointValue || '').trim().replace(/\/+$/, '') !== endpoint;
+      diagnosisHtml = `<div class="alert ${connected ? 'warn' : 'error'}">
+          ${saveNote ? `<span>${escapeHtml(saveNote)}</span>` : ''}
+          <strong class="check-title">${escapeHtml(diagnosis.title)}</strong>
+          <span>${escapeHtml(diagnosis.cause)}</span>
+          <strong>이렇게 해 보세요</strong>
+          <ol class="check-steps">${diagnosis.steps.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}</ol>
+          ${unsaved ? '<span>입력칸의 주소는 아직 저장되지 않았습니다. 이 결과는 이전에 저장한 주소를 확인한 것입니다.</span>' : ''}
+          ${dashboardPollPaused ? '<span>자동 재시도는 일시 중지했습니다. 「저장 및 연결 확인」 또는 「새로고침」으로 다시 시도하세요.</span>' : ''}
+        </div>`;
+    }
+    return `<div class="check-box" aria-busy="${running ? 'true' : 'false'}">
+        <span class="field-label">연결 확인 단계</span>
+        <ol class="check-list">${stageRows}</ol>
+        <small class="field-help" role="status">${escapeHtml(summary)}</small>
+        ${diagnosisHtml}
+        ${running ? '' : `<div class="btn-row"><button id="lb-v42-copy-connection" type="button" class="btn-secondary btn-sm">${escapeHtml(connectionCopyFeedback || '진단 정보 복사')}</button></div>
+        <details id="lb-v42-connection-detail" class="check-detail" ${connectionDetailOpen ? 'open' : ''}><summary>자세한 기술 정보</summary><pre>${escapeHtml(buildConnectionReport())}</pre></details>`}
+      </div>`;
+  };
+
+  const isDashboardFieldInUse = () => botSelectInteracting
+    || /^lb-v42-(?:endpoint|bot-select|float-[zxy])$/.test(String(document.activeElement?.id || ''));
+
+  // Rendering replaces every element, so a press must finish its click before a deferred render runs.
+  const flushPendingRender = () => {
+    if (!dashboardOpen || !dashboardRenderPending || dashboardPointerDown || isDashboardFieldInUse()) return;
+    const focusedId = String(document.activeElement?.id || '');
+    renderDashboard(endpointEditing);
+    if (focusedId && document.activeElement?.id !== focusedId) {
+      document.getElementById(focusedId)?.focus({ preventScroll: true });
+    }
+  };
+
+  const schedulePendingRender = () => {
+    if (dashboardRenderPending && !dashboardPointerDown) setTimeout(flushPendingRender, PENDING_RENDER_DELAY_MS);
+  };
+
+  const releaseDashboardPointer = () => {
+    document.removeEventListener('pointerup', releaseDashboardPointer, true);
+    document.removeEventListener('pointercancel', releaseDashboardPointer, true);
+    dashboardPointerDown = false;
+    schedulePendingRender();
+  };
+
+  const pressDashboardPointer = (event) => {
+    // A native select popup may never report pointerup; botSelectInteracting guards it instead.
+    if (event.target?.id === 'lb-v42-bot-select') return;
+    dashboardPointerDown = true;
+    document.addEventListener('pointerup', releaseDashboardPointer, true);
+    document.addEventListener('pointercancel', releaseDashboardPointer, true);
+  };
+
+  // Show the result of a check the user started unless they are typing, choosing a bot or mid-click.
+  const renderConnectionCheck = () => {
+    if (dashboardPointerDown) dashboardRenderPending = true;
+    else renderDashboard(!isDashboardFieldInUse());
+  };
+
   const renderDashboard = (force = false) => {
     if (!dashboardOpen) return;
     const liveEndpointInput = document.getElementById('lb-v42-endpoint');
@@ -3888,11 +4474,20 @@
     const endpointValue = endpointEditing
       ? endpointDraft
       : (endpointDraft || (configured ? baseEndpoint : (settings.endpoint || endpointPrefill)));
-    const connectionLabel = !configured ? '설정 전' : state.online ? '온라인' : state.checkedAt ? '연결 실패' : '확인 전';
-    const connectionTone = !configured ? '' : state.online ? 'ok' : state.checkedAt ? 'error' : 'working';
+    const dataFailed = state.online && connectionCheck.diagnosis?.stage === 'data';
+    const connectionLabel = !configured ? '설정 전'
+      : connectionCheck.running ? '연결 확인 중'
+        : dataFailed ? '온라인 · 목록 조회 실패'
+          : state.online ? '온라인'
+            : connectionCheck.diagnosis?.stage === 'version' ? '버전 확인 필요'
+              : state.checkedAt ? '연결 실패' : '확인 전';
+    const connectionTone = !configured ? ''
+      : connectionCheck.running ? 'working'
+        : dataFailed ? 'warn'
+          : state.online ? 'ok' : state.checkedAt ? 'error' : 'working';
     const armed = !watchSawActive && Date.now() < armedUntil;
     const activeCount = activeSessions().length;
-    const mainAlert = Boolean(state.error)
+    const mainAlert = Boolean(state.error || connectionCheck.diagnosis)
       || imageEndpointCheck.status === 'mismatch'
       || imageEndpointCheck.status === 'wrong_provider'
       || moduleVersionCheck.status === 'outdated'
@@ -4048,7 +4643,7 @@
         #${ROOT_ID} .btn-danger:hover:not(:disabled){background:#441e2a;border-color:#94384c}
         #${ROOT_ID} .btn-sm{padding:5px 10px;font-size:12px;border-radius:8px}
         #${ROOT_ID} button:disabled{opacity:.45;cursor:not-allowed}
-        #${ROOT_ID} button:focus-visible,#${ROOT_ID} a:focus-visible,#${ROOT_ID} input:focus-visible,#${ROOT_ID} select:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
+        #${ROOT_ID} button:focus-visible,#${ROOT_ID} a:focus-visible,#${ROOT_ID} summary:focus-visible,#${ROOT_ID} input:focus-visible,#${ROOT_ID} select:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
         #${ROOT_ID} .status-badge{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:650;padding:3px 9px;border-radius:999px;border:1px solid #313e59;background:#1c2538;color:#cbd5e1;font-variant-numeric:tabular-nums}
         #${ROOT_ID} .status-badge .dot{width:7px;height:7px;border-radius:50%;background:#7e8ba3;flex-shrink:0}
         #${ROOT_ID} .status-badge.ok{background:rgb(16 185 129 / 13%);border-color:rgb(52 211 153 / 38%);color:#6ee7b7}
@@ -4064,6 +4659,17 @@
         #${ROOT_ID} .alert strong{font-size:11px;letter-spacing:.01em}
         #${ROOT_ID} .alert.error{background:rgb(244 63 94 / 11%);border:1px solid rgb(251 113 133 / 35%);color:#fecdd3}
         #${ROOT_ID} .alert.warn{background:rgb(245 158 11 / 11%);border:1px solid rgb(251 191 36 / 34%);color:#fde68a}
+        #${ROOT_ID} .check-box{margin-top:14px}
+        #${ROOT_ID} .check-list{list-style:none;margin:8px 0 0;padding:0;border:1px solid #232f45;border-radius:10px;background:#0c111b}
+        #${ROOT_ID} .check-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;font-size:12.5px;color:#e2e8f0}
+        #${ROOT_ID} .check-row + .check-row{border-top:1px solid #1f293d}
+        #${ROOT_ID} .check-row .status-badge{flex-shrink:0}
+        #${ROOT_ID} .alert .check-title{font-size:13px}
+        #${ROOT_ID} .check-steps{margin:0;padding-left:20px}
+        #${ROOT_ID} .check-steps li + li{margin-top:3px}
+        #${ROOT_ID} .check-detail{margin-top:10px;font-size:12px;color:#8fa0bc}
+        #${ROOT_ID} .check-detail summary{cursor:pointer}
+        #${ROOT_ID} .check-detail pre{margin:8px 0 0;padding:10px 12px;border:1px solid #232f45;border-radius:9px;background:#0c111b;color:#cbd5e1;font-size:11.5px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
         #${ROOT_ID} .compare{border-left:4px solid #3a4866}
         #${ROOT_ID} .compare.ok{border-left-color:#34d399}
         #${ROOT_ID} .compare.warn{border-left-color:#fbbf24}
@@ -4143,13 +4749,13 @@
           <div class="topbar-inner">
             <div class="title-group">
               <div class="title-row">
-                <h1>soya comfy manager v86</h1>
+                <h1>soya comfy manager v88</h1>
                 <span class="status-badge ${connectionTone}"><span class="dot"></span>${escapeHtml(connectionLabel)}</span>
               </div>
               <div class="sub">삽화 서버 연결 · 주소 비교 · 진행 상태 · LLM 중계</div>
             </div>
             <div class="topbar-actions">
-              <button id="lb-v42-refresh" class="btn-secondary" ${configured ? '' : 'disabled'}>새로고침</button>
+              <button id="lb-v42-refresh" class="btn-secondary" ${configured && !connectionCheck.running ? '' : 'disabled'}>새로고침</button>
               <button id="lb-v42-close" class="btn-secondary">닫기</button>
             </div>
           </div>
@@ -4175,13 +4781,13 @@
                 </div>
                 <small class="field-help">한 번 저장하면 같은 서버 주소를 캐릭터 전환 시 자동 반영합니다. 짧은 슬롯 URL은 120자 이하여야 합니다.</small>
               </div>
-              ${state.error ? `<div class="alert error"><strong>연결 오류</strong><span>${escapeHtml(state.error)}</span>${dashboardPollPaused ? '<span>연결 실패로 자동 재시도를 일시 중지했습니다. 새 주소를 입력하고 「저장 및 연결 확인」을 누르거나 「새로고침」으로 다시 시도하세요.</span>' : ''}</div>` : ''}
+              ${renderConnectionSection(endpointValue)}
               ${endpointPersistWarning ? `<div class="alert warn"><strong>캐릭터 주소 반영 안내</strong><span>${escapeHtml(endpointPersistWarning)}</span></div>` : ''}
               <div class="divider"></div>
               <div class="field">
                 <label class="field-label" for="lb-v42-bot-select">백엔드 활성 봇</label>
                 <select id="lb-v42-bot-select" ${!configured || botState.loading || botState.saving ? 'disabled' : ''}>${botOptions}</select>
-                <small class="field-help">${!configured ? '서버 주소를 먼저 저장하세요.' : botState.loading ? '백엔드 봇 목록을 불러오는 중입니다.' : botState.saving ? '활성 봇을 저장하는 중입니다.' : `${botState.bots.length}개 봇 · 선택 즉시 백엔드에 저장됩니다.`}</small>
+                <small class="field-help">${!configured ? '서버 주소를 먼저 저장하세요.' : botState.loading ? '백엔드 봇 목록을 불러오는 중입니다.' : botState.saving ? '활성 봇을 저장하는 중입니다.' : !state.online ? '서버에 연결되면 봇 목록을 불러와 선택할 수 있습니다.' : botState.error && !botState.bots.length ? '봇 목록을 확인할 수 없습니다.' : `${botState.bots.length}개 봇 · 선택 즉시 백엔드에 저장됩니다.`}</small>
               </div>
               ${botState.error ? `<div class="alert warn"><span>${escapeHtml(botState.error)}</span></div>` : ''}
             </section>
@@ -4325,6 +4931,7 @@
     dashboardRenderPending = false;
     const nextRoot = document.getElementById(ROOT_ID);
     if (nextRoot && prevScrollTop > 0) nextRoot.scrollTop = prevScrollTop;
+    nextRoot?.addEventListener('pointerdown', pressDashboardPointer, true);
 
     const selectDashboardTab = (nextTab, { focusTab = false } = {}) => {
       if (!DASHBOARD_TABS.includes(nextTab) || nextTab === activeDashboardTab) return;
@@ -4364,12 +4971,10 @@
       stopTimer();
     });
     document.getElementById('lb-v42-endpoint')?.addEventListener('blur', () => {
-      if (!endpointEditing) {
-        if (dashboardRenderPending) renderDashboard();
-        if (!dashboardPollPaused) {
-          schedulePoll();
-          wakeLlmRelay();
-        }
+      schedulePendingRender();
+      if (!endpointEditing && !dashboardPollPaused) {
+        schedulePoll();
+        wakeLlmRelay();
       }
     });
     document.getElementById('lb-v42-endpoint')?.addEventListener('keydown', (event) => {
@@ -4410,7 +5015,7 @@
       botSelectEl.addEventListener('focus', markBotInteracting);
       botSelectEl.addEventListener('blur', () => {
         botSelectInteracting = false;
-        if (dashboardRenderPending) renderDashboard();
+        schedulePendingRender();
       });
       botSelectEl.addEventListener('change', (event) => {
         botSelectInteracting = false;
@@ -4492,14 +5097,21 @@
     bindFloatPositionInput('lb-v42-float-z', 'floatingZIndex', 0, 99999);
     bindFloatPositionInput('lb-v42-float-x', 'floatingOffsetX', 0, 4000);
     bindFloatPositionInput('lb-v42-float-y', 'floatingOffsetY', 0, 4000);
+    document.getElementById('lb-v42-copy-connection')?.addEventListener('click', () => {
+      void copyConnectionReport();
+    });
+    document.getElementById('lb-v42-connection-detail')?.addEventListener('toggle', (event) => {
+      connectionDetailOpen = Boolean(event.currentTarget?.open);
+    });
     document.getElementById('lb-v42-save-check')?.addEventListener('click', async () => {
+      let savedGen = null;
       try {
         const endpointInput = document.getElementById('lb-v42-endpoint');
         const rawInput = endpointInput ? String(endpointInput.value || '') : endpointDraft;
         endpointDraft = rawInput;
         const endpoint = normalizeEndpoint(rawInput);
         endpointGeneration += 1;
-        const savedGen = endpointGeneration;
+        savedGen = endpointGeneration;
         dashboardPollPaused = false;
         stopTimer();
         endpointDraft = endpoint;
@@ -4521,6 +5133,8 @@
         botState = {
           loading: false, saving: false, bots: [], selected: '', draft: '', error: '',
         };
+        const check = beginConnectionCheck('save');
+        renderDashboard(true);
         await saveSettings();
         try {
           const result = await persistEndpointForCurrentCharacter(endpoint);
@@ -4544,11 +5158,26 @@
         syncLlmRelayState();
         await initIllustrationActionSignalBridge({ allowPromptBehindDashboard: true });
         if (fetchLogPermissionGranted) await checkImageEndpoint({ forceRender: false });
-        await poll();
-        if (savedGen === endpointGeneration && state.online && !botState.bots.length) await loadBotSelection();
+        if (connectionCheck !== check) return;
+        await poll({ manual: true });
+        if (savedGen === endpointGeneration && state.online && !connectionCheck.diagnosis
+            && !botState.bots.length) await loadBotSelection();
       } catch (error) {
-        endpointEditing = true;
+        if (savedGen !== null && savedGen !== endpointGeneration) return;
+        // Drop any check still running for the saved address so it cannot replace this result.
+        activePollId += 1;
+        polling = false;
+        endpointEditing = savedGen === null;
         state = { ...state, online: false, error: errorText(error), checkedAt: Date.now() };
+        connectionCheck = {
+          running: false,
+          phase: '',
+          source: 'save',
+          endpoint: savedGen === null ? endpointDraft.trim() : baseEndpoint,
+          checkedAt: Date.now(),
+          responseMs: null,
+          diagnosis: savedGen === null ? diagnoseAddressFormat(error) : diagnoseConnection(error, baseEndpoint),
+        };
         renderDashboard(true);
       }
     });
@@ -4566,17 +5195,21 @@
       void copyModuleDownloadUrl();
     });
     document.getElementById('lb-v42-refresh')?.addEventListener('click', async () => {
+      if (connectionCheck.running) return;
       watchEnabled = true;
       dashboardPollPaused = false;
       consecutivePollFailures = 0;
       wakeLlmRelay();
       const refreshGen = endpointGeneration;
+      const check = beginConnectionCheck('refresh');
+      renderConnectionCheck();
       void inspectActiveModuleVersion({ forceRender: false });
       if (fetchLogPermissionGranted) await checkImageEndpoint({ forceRender: false });
-      await poll();
+      if (connectionCheck !== check) return;
+      await poll({ manual: true });
       if (refreshGen === endpointGeneration && state.online) {
         if (state.health?.simple_live === true) void syncSimpleRoster('refresh');
-        if (!botState.bots.length) await loadBotSelection();
+        if (!connectionCheck.diagnosis && !botState.bots.length) await loadBotSelection();
       }
     });
     document.getElementById('lb-v42-arm')?.addEventListener('click', async () => {
@@ -4614,22 +5247,30 @@
     });
   };
 
-  const getCompatibleHealth = async (targetEndpoint = baseEndpoint, expectedGen = endpointGeneration) => {
+  const getCachedHealth = (targetEndpoint, expectedGen) => (
+    targetEndpoint === baseEndpoint && expectedGen === endpointGeneration
+      && state.health && Date.now() - healthCheckedAt < HEALTH_CACHE_MS
+      ? state.health
+      : null
+  );
+
+  const requestCompatibleHealth = async (targetEndpoint, expectedGen) => {
     const now = Date.now();
-    if (targetEndpoint === baseEndpoint && expectedGen === endpointGeneration
-        && state.health && now - healthCheckedAt < HEALTH_CACHE_MS) {
-      return state.health;
-    }
     try {
-      const health = await fetchJson('/api/illustration_context/bridge/health', { endpoint: targetEndpoint });
-      if (health?.ok !== true || safeNumber(health?.version) < 10
-          || health?.short_slot_manifest !== true || safeNumber(health?.lookup_key_length) !== 24
-          || safeNumber(health?.max_slot_manifest_count) !== MAX_EXACT_SLOT_COUNT
-          || health?.bot_selection !== true || health?.easy_edit !== true
-          || health?.slot_animation_metadata !== true
-          || health?.asset_display_metadata !== true
-          || health?.asset_reroll !== true) {
-        throw new Error('연결된 서버가 필요한 삽화 기능을 지원하지 않습니다. 서버를 업데이트하세요.');
+      const health = await fetchJson(HEALTH_PATH, { endpoint: targetEndpoint });
+      const serverVersion = safeNumber(health?.version);
+      const missingFeatures = REQUIRED_SERVER_FEATURES
+        .filter((feature) => !feature.supported(health))
+        .map((feature) => feature.label);
+      if (health?.ok !== true || serverVersion < REQUIRED_BRIDGE_VERSION || missingFeatures.length) {
+        throw createConnectionError('연결된 서버가 필요한 삽화 기능을 지원하지 않습니다. 서버를 업데이트하세요.', {
+          kind: 'incompatible',
+          pathname: HEALTH_PATH,
+          elapsedMs: Date.now() - now,
+          recognized: serverVersion > 0 || health?.service === 'illustration_context_bridge',
+          serverVersion,
+          missingFeatures,
+        });
       }
       if (expectedGen === endpointGeneration) {
         healthCheckedAt = now;
@@ -4637,15 +5278,23 @@
       return health;
     } catch (error) {
       if (expectedGen === endpointGeneration) {
+        healthCheckedAt = 0;
         console.error(LOG, 'connection.health_failed', targetEndpoint, error);
       }
-      throw new Error(`[플러그인 서버 주소 연결 실패] 대시보드의 서버 HTTPS 주소와 서버 실행 상태를 확인하세요. Risu WebUI URL은 별도 설정입니다. 원인: ${errorText(error)}`);
+      throw createConnectionError(
+        `[플러그인 서버 주소 연결 실패] 대시보드의 서버 HTTPS 주소와 서버 실행 상태를 확인하세요. Risu WebUI URL은 별도 설정입니다. 원인: ${errorText(error)}`,
+        error?.connection,
+      );
     }
   };
 
-  async function poll() {
+  const getCompatibleHealth = async (targetEndpoint = baseEndpoint, expectedGen = endpointGeneration) => (
+    getCachedHealth(targetEndpoint, expectedGen) || requestCompatibleHealth(targetEndpoint, expectedGen)
+  );
+
+  async function poll({ manual = false } = {}) {
     if (!settings.configured || !baseEndpoint) return;
-    if (polling && activePollEndpointGen === endpointGeneration) return;
+    if (!manual && polling && activePollEndpointGen === endpointGeneration) return;
     const myPollId = ++activePollId;
     const myEndpointGen = endpointGeneration;
     const myEndpoint = baseEndpoint;
@@ -4654,19 +5303,42 @@
     lastPollStartedAt = Date.now();
     const pollEpoch = discoveryEpoch;
     stopTimer();
+    let health = null;
+    let healthRequested = false;
+    let responseMs = null;
+    let botError = null;
+    const requestHealth = async () => {
+      const requestedAt = Date.now();
+      try {
+        health = await requestCompatibleHealth(myEndpoint, myEndpointGen);
+        healthRequested = true;
+      } finally {
+        responseMs = Date.now() - requestedAt;
+      }
+    };
     try {
-      const health = await getCompatibleHealth(myEndpoint, myEndpointGen);
+      if (!manual) health = getCachedHealth(myEndpoint, myEndpointGen);
+      if (!health) await requestHealth();
       if (myPollId !== activePollId || myEndpointGen !== endpointGeneration) return;
-      const [sessionData, botPayload] = await Promise.all([
+      if (manual) {
+        connectionCheck = { ...connectionCheck, phase: 'data' };
+        renderConnectionCheck();
+      }
+      const [sessionResult, botResult] = await Promise.allSettled([
         fetchJson('/api/illustration_context/bridge/sessions?limit=20', { endpoint: myEndpoint }),
         dashboardOpen
-          ? fetchJson('/api/illustration_context/bridge/bots', { endpoint: myEndpoint }).catch((e) => {
-            console.warn(LOG, 'poll.bot_selection.fetch_failed', errorText(e));
-            return null;
-          })
+          ? fetchJson('/api/illustration_context/bridge/bots', { endpoint: myEndpoint })
           : Promise.resolve(null),
       ]);
       if (myPollId !== activePollId || myEndpointGen !== endpointGeneration) return;
+      const botPayload = botResult.status === 'fulfilled' ? botResult.value : null;
+      if (botResult.status === 'rejected') {
+        botError = botResult.reason;
+        console.warn(LOG, 'poll.bot_selection.fetch_failed', errorText(botError));
+        if (!botState.saving) {
+          botState = { ...botState, loading: false, error: `봇 목록을 불러오지 못했습니다: ${errorText(botError)}` };
+        }
+      }
       // 봇 선택 동기화 — 사용자가 드롭다운을 편집 중이거나 저장 중일 때는 덮어쓰지 않는다.
       // (프론트 삽화 백업 탭이나 다른 곳에서 활성봇을 바꾼 경우 폴링 주기 내 반영)
       if (botPayload && !botState.saving && !botSelectInteracting && botState.draft === botState.selected) {
@@ -4684,6 +5356,8 @@
           };
         }
       }
+      if (sessionResult.status === 'rejected') throw sessionResult.reason;
+      const sessionData = sessionResult.value;
       if (!Array.isArray(sessionData?.sessions)) throw new Error('sessions response has no array');
       const sessions = await Promise.all(sessionData.sessions.map(enrichSessionSafely));
       if (myPollId !== activePollId || myEndpointGen !== endpointGeneration) return;
@@ -4691,6 +5365,12 @@
       dashboardPollPaused = false;
       wakeLlmRelay();
       state = { online: true, error: '', checkedAt: Date.now(), health, sessions };
+      recordConnectionCheck({
+        manual,
+        healthRequested,
+        responseMs,
+        diagnosis: botError ? diagnoseConnectionData([{ id: 'bots', label: '봇 목록', error: botError }]) : null,
+      });
       if (health?.simple_live === true
           && (!lastSyncedSimpleRosterKey || (state.checkedAt - lastSimpleRosterPollAt) >= SIMPLE_ROSTER_POLL_INTERVAL_MS)) {
         void syncSimpleRoster('poll');
@@ -4763,8 +5443,25 @@
       }
     } catch (error) {
       if (myPollId !== activePollId || myEndpointGen !== endpointGeneration) return;
+      let failure = error;
+      if (health && !healthRequested && dashboardOpen) {
+        // The cached success may be stale; check again before blaming the list request.
+        try { await requestHealth(); } catch (healthError) { failure = healthError; }
+        if (myPollId !== activePollId || myEndpointGen !== endpointGeneration) return;
+      }
       consecutivePollFailures += 1;
-      const errMsg = errorText(error);
+      const errMsg = errorText(failure);
+      recordConnectionCheck({
+        manual,
+        healthRequested,
+        responseMs,
+        diagnosis: healthRequested
+          ? diagnoseConnectionData([
+            { id: 'sessions', label: '세션 목록', error: failure },
+            ...(botError ? [{ id: 'bots', label: '봇 목록', error: botError }] : []),
+          ])
+          : diagnoseConnection(failure, myEndpoint),
+      });
       const keepActiveFloating = !dashboardOpen
         && state.online
         && activeSessions().length > 0
@@ -4772,7 +5469,14 @@
       if (keepActiveFloating) {
         state = { ...state, error: errMsg, checkedAt: Date.now() };
       } else {
-        state = { ...state, online: false, error: errMsg, checkedAt: Date.now(), sessions: [] };
+        state = {
+          ...state,
+          online: healthRequested,
+          error: errMsg,
+          checkedAt: Date.now(),
+          health: healthRequested ? health : state.health,
+          sessions: [],
+        };
       }
       if (dashboardOpen) {
         if (!watchSawActive || consecutivePollFailures >= TRANSIENT_FAILURE_KEEP_FLOATING_LIMIT) {
@@ -4792,7 +5496,8 @@
       if (myPollId !== activePollId) return;
       polling = false;
       publishStateChange();
-      renderDashboard();
+      if (manual) renderConnectionCheck();
+      else renderDashboard();
       await renderFloatingWindow();
       if (pollAgainAfterCurrent) {
         pollAgainAfterCurrent = false;
@@ -4810,6 +5515,7 @@
     endpointEditing = false;
     botSelectInteracting = false;
     dashboardRenderPending = false;
+    dashboardPointerDown = false;
     lastDashboardHtml = '';
     endpointDraft = settings.endpoint || baseEndpoint || endpointPrefill;
     const openEndpointGen = endpointGeneration;
@@ -4845,7 +5551,7 @@
         }
         renderDashboard();
         if (state.health?.simple_live === true) void syncSimpleRoster('dashboard-open');
-        if (!botState.bots.length) await loadBotSelection();
+        if (!connectionCheck.diagnosis && !botState.bots.length) await loadBotSelection();
       }
     }
   };
@@ -4934,6 +5640,8 @@
       characterSyncTimer = null;
       if (copyFeedbackTimer !== null) clearTimeout(copyFeedbackTimer);
       copyFeedbackTimer = null;
+      if (connectionCopyFeedbackTimer !== null) clearTimeout(connectionCopyFeedbackTimer);
+      connectionCopyFeedbackTimer = null;
       if (moduleLinkCopyFeedbackTimer !== null) clearTimeout(moduleLinkCopyFeedbackTimer);
       moduleLinkCopyFeedbackTimer = null;
       await closeModuleDownloadModal();
