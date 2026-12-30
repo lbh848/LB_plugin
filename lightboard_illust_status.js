@@ -1,7 +1,7 @@
 //@name lightboard-illust-status-v42
-//@display-name soya comfy manager plugin v89
+//@display-name soya comfy manager plugin v90
 //@api 3.0
-//@version 89
+//@version 90
 //@author soya
 //@update-url https://raw.githubusercontent.com/lbh848/LB_plugin/main/lightboard_illust_status.js
 //@link https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh SOYA 삽화 모듈 다운로드
@@ -234,7 +234,7 @@
   const COMPLETION_CONFIRM_POLLS = 3;
   const COMPLETION_DISPLAY_MS = 8000;
   const CHARACTER_SYNC_DEBOUNCE_MS = 500;
-  const PLUGIN_VERSION = '89';
+  const PLUGIN_VERSION = '90';
   const REQUIRED_MODULE_VERSION = 80;
   const REQUIRED_MODULE_LABEL = `soya-v${REQUIRED_MODULE_VERSION}`;
   const MODULE_DOWNLOAD_URL = 'https://drive.proton.me/urls/VCVXPXN18M#pU3alCDwURvh';
@@ -1063,9 +1063,12 @@
     const retryStep = '「새로고침」을 눌러 다시 확인하세요.';
     // Comfy공방 runs only one of the two addresses at a time.
     const issueStep = '주소가 없으면 「주소 발급」을 누르세요. 고정 주소가 연결되어 있으면 그 「연결 종료」를 먼저 눌러야 합니다.';
+    // Older Comfy공방 versions show 「연결됨」 as soon as an address is issued.
+    const newAddressStep = '새로 발급한 주소는 접속되기까지 몇 분 걸릴 수 있으니 그동안 「재발급」을 누르지 마세요. Comfy공방의 랜덤 주소에 「등록 대기 중」이 보이면 「연결됨」으로 바뀐 뒤 입력하세요. 이 표시 없이 바로 「연결됨」이 나오는 이전 버전에서는 몇 분 기다린 뒤 입력하세요.';
     const currentAddressSteps = [
       `Comfy공방에서 삽화 → 외부 연결 → 랜덤 주소를 열어 현재 주소를 복사하세요. ${issueStep}`,
       '주소가 그대로이거나 계속 실패하면 「재발급」을 누른 뒤 새 주소를 복사하세요.',
+      newAddressStep,
       `복사한 주소를 위 「서버 HTTPS 주소」와 ${RISU_IMAGE_SETTING_PATH}에 붙여넣고 「저장 및 연결 확인」을 누르세요.`,
     ];
     // A new address without a DNS record fails exactly like an expired one, and reissuing restarts the wait.
@@ -1076,12 +1079,24 @@
       `Comfy공방의 삽화 → 외부 연결 → 랜덤 주소에 표시된 현재 주소가 위 「서버 HTTPS 주소」와 같은지 확인하세요. ${issueStep}`,
       `주소가 다르면 현재 주소를 위 「서버 HTTPS 주소」와 ${RISU_IMAGE_SETTING_PATH}에 붙여넣고 「저장 및 연결 확인」을 누르세요.`,
       '10분쯤 지나도 계속 실패할 때만 「재발급」을 누르고, 새 주소를 위 두 곳에 다시 붙여넣으세요.',
+      newAddressStep,
     ];
-    const tailscaleHostSteps = [
-      'Comfy공방이 실행 중이고 삽화 → 외부 연결 → 고정 주소가 발급된 상태인지 확인하세요.',
-      'Comfy공방 PC에서 Tailscale이 켜져 있고 로그인되어 있는지 확인하세요.',
+    const restartSteps = type === 'random'
+      ? [
+        `다시 시작하면 랜덤 주소가 바뀝니다. 삽화 → 외부 연결 → 랜덤 주소에서 새 주소를 복사하세요. ${issueStep}`,
+        newAddressStep,
+        `새 주소를 위 「서버 HTTPS 주소」와 ${RISU_IMAGE_SETTING_PATH}에 붙여넣고 「저장 및 연결 확인」을 누르세요.`,
+      ]
+      : ['다시 시작한 뒤 「새로고침」을 누르세요.'];
+    const tailscaleHostStep = 'Comfy공방 PC에서 Tailscale이 켜져 있고 로그인되어 있는지, Comfy공방의 삽화 → 외부 연결 → 고정 주소가 발급된 상태인지 확인하세요.';
+    const switchToRandomSteps = [
+      `웹 버전 Risu에서 계속 실패하면 삽화 → 외부 연결 → 랜덤 주소로 바꿔 보세요. 고정 주소가 연결되어 있으면 「연결 종료」를 먼저 누른 뒤 랜덤 주소에서 「주소 발급」을 누르세요. 새 주소는 위 「서버 HTTPS 주소」와 ${RISU_IMAGE_SETTING_PATH}에 모두 입력해야 합니다.`,
+      newAddressStep,
     ];
-    const switchToRandomStep = `웹 버전 Risu에서 계속 실패하면 랜덤 주소로 바꿔 보세요. 고정 주소가 연결되어 있으면 「연결 종료」를 먼저 누른 뒤 랜덤 주소에서 「주소 발급」을 누르세요. 새 주소는 위 「서버 HTTPS 주소」와 ${RISU_IMAGE_SETTING_PATH}에 모두 입력해야 합니다.`;
+    const customDnsSteps = [
+      '위 「서버 HTTPS 주소」에 오타가 없는지 확인하세요.',
+      '도메인을 사용한다면 DNS 설정이 터널을 가리키는지 확인하세요.',
+    ];
     let reachSteps = [
       'Comfy공방이 실행 중인지 확인하세요.',
       '이 주소를 연결하는 터널 프로그램이 실행 중인지 확인하세요.',
@@ -1092,10 +1107,10 @@
       reachSteps = ['Comfy공방이 실행 중인지 확인하세요.', ...currentAddressSteps];
     } else if (type === 'tailscale') {
       reachSteps = [
-        ...tailscaleHostSteps,
+        tailscaleHostStep,
         '지금 Risu를 여는 기기를 Comfy공방 PC와 같은 Tailscale 네트워크에 연결하세요. Risu를 직접 설치한 서버에서 쓰고 있다면 그 서버도 연결하세요.',
         retryStep,
-        switchToRandomStep,
+        ...switchToRandomSteps,
       ];
     }
     const wrongAddressSteps = [
@@ -1113,12 +1128,6 @@
       }
       const features = info.missingFeatures.join(', ');
       const versionCause = `주소와 서버 연결은 정상입니다. 서버 기능 버전은 ${info.serverVersion}이지만 다음 기능이 없거나 규격이 맞지 않습니다: ${features}.`;
-      const restartSteps = type === 'random'
-        ? [
-          '다시 시작하면 랜덤 주소가 바뀝니다. 삽화 → 외부 연결 → 랜덤 주소에서 새 주소를 복사하세요.',
-          `새 주소를 위 「서버 HTTPS 주소」와 ${RISU_IMAGE_SETTING_PATH}에 붙여넣고 「저장 및 연결 확인」을 누르세요.`,
-        ]
-        : ['다시 시작한 뒤 「새로고침」을 누르세요.'];
       if (info.serverVersion >= REQUIRED_BRIDGE_VERSION && !features) {
         return result('server', 'not_ready', 'Comfy공방이 정상 상태가 아니라고 응답했습니다',
           '주소와 Comfy공방은 연결되었지만 서버가 아직 준비되지 않았을 가능성이 큽니다.',
@@ -1162,15 +1171,14 @@
         return result('reach', 'relay_connect', '주소에 접속하지 못했습니다',
           `${relayCause} Risu를 직접 설치한 서버가 Comfy공방 PC와 같은 Tailscale 네트워크에 연결되어 있지 않을 가능성이 큽니다. Comfy공방 PC나 고정 주소가 꺼져 있을 수도 있습니다.`, [
             'Risu를 직접 설치한 서버에서 Tailscale이 켜져 있고 Comfy공방 PC와 같은 네트워크에 연결되어 있는지 확인하세요.',
-            ...tailscaleHostSteps,
+            tailscaleHostStep,
             retryStep,
-            switchToRandomStep,
+            ...switchToRandomSteps,
           ]);
       }
       return result('reach', 'relay_connect', '주소에 접속하지 못했습니다',
         `${relayCause} 주소에 오타가 있거나 도메인(DNS) 또는 터널에 문제가 있을 가능성이 큽니다. Risu 서버의 인터넷 연결 문제일 수도 있습니다.`, [
-          '위 「서버 HTTPS 주소」에 오타가 없는지 확인하세요.',
-          '도메인을 사용한다면 DNS 설정이 터널을 가리키는지 확인하세요.',
+          ...customDnsSteps,
           ...reachSteps,
         ]);
     }
@@ -1186,29 +1194,53 @@
       }
       return result('reach', 'network', '주소에 접속하지 못했습니다', cause, reachSteps);
     }
-    if (info.status === 530 || info.cloudflareCode === '1033' || info.cloudflareCode === '1016') {
+    if (info.cloudflareCode === '1016') {
+      // Cloudflare could not resolve the name. A Worker-based Risu relay answers this for any unregistered address.
+      if (type === 'random') {
+        return result('reach', 'name_not_found', '랜덤 주소를 인터넷에서 찾지 못했습니다',
+          `입력한 주소를 인터넷에서 찾지 못했습니다. ${unresolvedRandomCause} 주소를 잘못 입력했을 수도 있습니다.`,
+          unresolvedRandomSteps);
+      }
+      if (type === 'tailscale') {
+        return result('reach', 'name_not_found', '주소를 인터넷에서 찾지 못했습니다',
+          '고정 주소는 보통 같은 Tailscale 네트워크 안에서만 접속되므로, 웹 버전 Risu의 중계 서버가 찾지 못했을 가능성이 큽니다. 주소를 잘못 입력했을 수도 있습니다.', [
+            '위 「서버 HTTPS 주소」가 Comfy공방의 삽화 → 외부 연결 → 고정 주소와 같은지 확인하세요.',
+            ...switchToRandomSteps,
+          ]);
+      }
+      return result('reach', 'name_not_found', '주소가 Comfy공방까지 연결되지 않습니다',
+        'Cloudflare가 이 주소 또는 주소가 가리키는 서버를 DNS에서 찾지 못했습니다. 주소에 오타가 있거나 도메인의 DNS 레코드 또는 터널의 호스트 이름 설정이 잘못되었을 가능성이 큽니다.', [
+          ...customDnsSteps,
+          '터널에 등록한 호스트 이름이 이 주소와 같은지 확인하세요.',
+          retryStep,
+        ]);
+    }
+    if (info.status === 530 || info.cloudflareCode === '1033') {
+      if (type === 'random' && info.cloudflareCode !== '1033') {
+        return result('reach', 'tunnel_unknown', unresolvedRandomTitle,
+          `Cloudflare가 이 주소에 연결하지 못했지만 정확한 원인은 확인할 수 없습니다. ${unresolvedRandomCause}`,
+          unresolvedRandomSteps);
+      }
       if (type === 'random') {
         return result('reach', 'tunnel_down', '랜덤 주소가 연결되지 않습니다',
           '랜덤 주소가 만료되었거나 터널이 꺼져 있을 가능성이 큽니다. 랜덤 주소는 새로 발급하거나 Comfy공방을 다시 시작하면 바뀝니다.',
           currentAddressSteps);
       }
       return result('reach', 'tunnel_down', '주소가 Comfy공방까지 연결되지 않습니다',
-        info.cloudflareCode === '1016'
-          ? 'Cloudflare가 연결할 원본 서버를 찾지 못했습니다. 도메인의 DNS 또는 터널 설정이 잘못되었을 가능성이 큽니다.'
-          : '터널 또는 원본 서버에 연결할 수 없습니다. 터널 프로그램이나 Comfy공방이 꺼져 있을 가능성이 큽니다.',
+        '터널 또는 원본 서버에 연결할 수 없습니다. 터널 프로그램이나 Comfy공방이 꺼져 있을 가능성이 큽니다.',
         reachSteps);
     }
     if (info.status === 503 && /외부 연결 서버를 종료/.test(info.serverError || '')) {
       return result('server', 'shutting_down', 'Comfy공방이 종료되는 중입니다',
         '주소는 연결되었지만 Comfy공방이 외부 연결을 종료하고 있다고 응답했습니다.',
-        ['Comfy공방이 완전히 종료된 뒤 다시 시작하세요.', ...(type === 'random' ? currentAddressSteps : [retryStep])]);
+        ['Comfy공방이 완전히 종료된 뒤 다시 시작하세요.', ...restartSteps]);
     }
     if (info.status === 503 && /삽화 서버에 연결할 수 없습니다/.test(info.serverError || '')) {
       return result('server', 'worker_down', 'Comfy공방의 삽화 서버가 응답하지 않습니다',
         '주소와 Comfy공방은 연결되었지만 내부 삽화 서버가 아직 시작 중이거나 멈췄을 가능성이 큽니다.', [
           '잠시 기다린 뒤 「새로고침」을 누르세요.',
           '계속 실패하면 Comfy공방을 다시 시작하세요.',
-          ...(type === 'random' ? currentAddressSteps : []),
+          ...(type === 'random' ? restartSteps : []),
         ]);
     }
     if (info.status >= 502 && info.status <= 529) {
@@ -1302,6 +1334,7 @@
       `플러그인 버전: v${PLUGIN_VERSION}`,
       `확인 시각: ${formatConnectionTime(checkedAt)}`,
       `결과: ${failedStage ? `${failedStage.label} 실패 (${diagnosis.title})` : '모두 통과'}`,
+      diagnosis?.code ? `진단 코드: ${diagnosis.code}` : '',
       `단계: ${connectionStageStatuses().map((stage) => `${stage.label}=${stage.text}`).join(', ')}`,
       `주소 종류: ${address.typeLabel}`,
       address.maskedHost ? `주소: ${address.maskedHost}` : '',
@@ -4770,7 +4803,7 @@
           <div class="topbar-inner">
             <div class="title-group">
               <div class="title-row">
-                <h1>soya comfy manager v89</h1>
+                <h1>soya comfy manager v90</h1>
                 <span class="status-badge ${connectionTone}"><span class="dot"></span>${escapeHtml(connectionLabel)}</span>
               </div>
               <div class="sub">삽화 서버 연결 · 주소 비교 · 진행 상태 · LLM 중계</div>
